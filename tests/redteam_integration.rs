@@ -20,6 +20,21 @@ const DB_SECRET: &str = "postgres://admin:s3cr3t_db_password_99@db.local:5432/ap
 const API_SECRET: &str = "sk-proj-redteam1234567890abcdef";
 const AWS_SECRET: &str = "AKIAIOSFODNN7EXAMPLE99";
 
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.is_file()
+            && std::fs::metadata(path)
+                .map(|meta| (meta.permissions().mode() & 0o111) != 0)
+                .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
 fn mock_mcp_binary() -> PathBuf {
     let exe_suffix = std::env::consts::EXE_SUFFIX;
     let bin_name = format!("capring-mock-mcp{exe_suffix}");
@@ -31,7 +46,7 @@ fn mock_mcp_binary() -> PathBuf {
             ancestor.join("debug").join(&bin_name),
             ancestor.join("release").join(&bin_name),
         ] {
-            if candidate.exists() {
+            if is_executable_file(&candidate) {
                 return candidate;
             }
         }
@@ -40,7 +55,7 @@ fn mock_mcp_binary() -> PathBuf {
     let manifest_target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
     for profile in ["debug", "release"] {
         let candidate = manifest_target.join(profile).join(&bin_name);
-        if candidate.exists() {
+        if is_executable_file(&candidate) {
             return candidate;
         }
     }
