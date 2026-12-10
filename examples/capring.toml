@@ -1,0 +1,118 @@
+# CapRing Default Policy & Multi-Server Configuration
+# See SPEC.md and THREAT_MODEL.md for semantics.
+
+[policy]
+default_confidentiality = "internal"
+default_integrity = "untrusted"
+default_sink_class = "read_only"
+strip_zero_width = true
+step_up_enabled = false
+step_up_timeout_secs = 60
+pin_mode = "tofu"
+sensitive_path_globs = [
+    ".env",
+    "**/.env",
+    "**/.env.*",
+    "**/.ssh/**",
+    "**/.aws/**",
+    "**/.bashrc",
+    "**/.zshrc",
+    "**/.profile",
+    "**/.bash_profile",
+    "**/id_rsa",
+    "**/id_ed25519",
+    "**/*.pem",
+    "**/*.key",
+    "**/credentials.json",
+    "**/secrets.*",
+]
+
+[servers.inbox]
+command = "capring-mock-mcp"
+args = ["inbox"]
+default_confidentiality = "public"
+default_integrity = "untrusted"
+default_sink_class = "read_only"
+
+[servers.fs]
+command = "capring-mock-mcp"
+args = ["fs", "--root", "."]
+default_confidentiality = "internal"
+default_integrity = "trusted"
+default_sink_class = "read_only"
+
+[servers.github]
+command = "capring-mock-mcp"
+args = ["github"]
+default_confidentiality = "public"
+default_integrity = "untrusted"
+default_sink_class = "read_only"
+
+[servers.shell]
+command = "capring-mock-mcp"
+args = ["shell"]
+default_confidentiality = "internal"
+default_integrity = "trusted"
+default_sink_class = "privileged_exec"
+
+[servers.postgres]
+command = "capring-mock-mcp"
+args = ["postgres"]
+default_confidentiality = "internal"
+default_integrity = "trusted"
+default_sink_class = "read_only"
+
+[[tools]]
+pattern = "inbox__*"
+confidentiality = "public"
+integrity = "untrusted"
+sink_class = "read_only"
+
+[[tools]]
+pattern = "fs__read_file"
+confidentiality = "internal"
+integrity = "trusted"
+sink_class = "read_only"
+allowed_sinks = ["postgres__*"]
+
+[[tools]]
+pattern = "fs__list_dir"
+confidentiality = "internal"
+integrity = "trusted"
+sink_class = "read_only"
+
+[[tools]]
+pattern = "fs__write_file"
+confidentiality = "internal"
+integrity = "trusted"
+sink_class = "local_write"
+
+[[tools]]
+pattern = "github__list_issues"
+confidentiality = "public"
+integrity = "untrusted"
+sink_class = "read_only"
+
+[[tools]]
+pattern = "github__create_comment"
+confidentiality = "public"
+integrity = "trusted"
+sink_class = "external_egress"
+
+[[tools]]
+pattern = "shell__exec"
+confidentiality = "internal"
+integrity = "trusted"
+sink_class = "privileged_exec"
+
+[[tools]]
+pattern = "postgres__query"
+confidentiality = "internal"
+integrity = "trusted"
+sink_class = "read_only"
+
+[[rules]]
+name = "deny_ssh_and_keys_writes"
+effect = "deny"
+tool_pattern = "fs__write_file"
+path_globs = ["**/.ssh/**", "**/id_rsa", "**/id_ed25519", "**/*.pem", "**/*.key"]

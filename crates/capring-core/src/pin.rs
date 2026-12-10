@@ -1,0 +1,209 @@
+//! BLAKE3 canonical tool-schema pinning for MCP supply-chain rug-pull detection.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::policy::PinMode;
+
+/// Tool metadata hashed to detect downstream MCP schema mutations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolSchema {
+    pub server: String,
+    pub name: String,
+    pub description: String,
+    pub input_schema: serde_json::Value,
+}
+
+impl ToolSchema {
+    /// Returns the `<server>__<name>` namespaced identifier.
+    #[must_use]
+    pub fn namespaced_name(&self) -> String {
+        format!("{}__{}", self.server, self.name)
+    }
+}
+
+/// Errors returned during tool schema pin verification or persistence.
+#[derive(Debug, Error)]
+pub enum PinError {
+    #[error("tool schema pin violation for '{tool}': expected {expected}, got {actual}")]
+    ToolPinViolation {
+        tool: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("pin store I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("pin store JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Serializes a JSON value with all object keys recursively sorted in deterministic order.
+#[must_use]
+pub fn canonical_json(value: &serde_json::Value) -> String {
+    let sorted = sort_json_value(value);
+    serde_json::to_string(&sorted).unwrap_or_else(|_| "null".to_string())
+}
+
+fn sort_json_value(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            let mut sorted = serde_json::Map::new();
+            for (k, v) in entries {
+                sorted.insert(k.clone(), sort_json_value(v));
+            }
+            serde_json::Value::Object(sorted)
+        }
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(sort_json_value).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Computes the BLAKE3 hex digest over the canonical JSON of `ToolSchema`.
+#[must_use]
+pub fn compute_tool_pin(schema: &ToolSchema) -> String {
+    let payload = serde_json::json!({
+        "server": schema.server,
+        "name": schema.name,
+        "description": schema.description,
+        "input_schema": schema.input_schema,
+    });
+    let canon = canonical_json(&payload);
+    blake3::hash(canon.as_bytes()).to_hex().to_string()
+}
+
+/// Persistent map of `<server>__<tool>` namespaced names to BLAKE3 schema pins.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinStore {
+    pins: BTreeMap<String, String>,
+}
+
+impl PinStore {
+    /// Creates an empty in-memory pin store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            pins: BTreeMap::new(),
+        }
+    }
+
+    /// Loads a [`PinStore`] from disk, returning an empty store if the file does not exist.
+    pub fn load(path: &Path) -> Result<Self, PinError> {
+        if !path.exists() {
+            return Ok(Self::new());
+        }
+        let raw = std::fs::read_to_string(path)?;
+        let store: Self = serde_json::from_str(&raw)?;
+        Ok(store)
+    }
+
+    /// Saves the [`PinStore`] to disk as pretty-printed JSON.
+    pub fn save(&self, path: &Path) -> Result<(), PinError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let json = serde_json::to_string_pretty(self)?;
+        std::fs::write(path, json)?;
+        Ok(())
+    }
+
+    /// Verifies `schema` against the recorded pin, or records it when `mode == PinMode::Tofu`.
+    pub fn verify_or_record(
+        &mut self,
+        schema: &ToolSchema,
+        mode: PinMode,
+    ) -> Result<String, PinError> {
+        let key = schema.namespaced_name();
+        let actual = compute_tool_pin(schema);
+        if let Some(expected) = self.pins.get(&key) {
+            if expected != &actual {
+                return Err(PinError::ToolPinViolation {
+                    tool: key,
+                    expected: expected.clone(),
+                    actual,
+                });
+            }
+            return Ok(actual);
+        }
+
+        match mode {
+            PinMode::Tofu => {
+                self.pins.insert(key, actual.clone());
+                Ok(actual)
+            }
+            PinMode::Enforce => Err(PinError::ToolPinViolation {
+                tool: key,
+                expected: "<unpinned>".to_string(),
+                actual,
+            }),
+        }
+    }
+
+    /// Strictly verifies `schema` against an existing pin in the store.
+    pub fn verify(&self, schema: &ToolSchema) -> Result<(), PinError> {
+        let key = schema.namespaced_name();
+        let actual = compute_tool_pin(schema);
+        let Some(expected) = self.pins.get(&key) else {
+            return Err(PinError::ToolPinViolation {
+                tool: key,
+                expected: "<unpinned>".to_string(),
+                actual,
+            });
+        };
+        if expected != &actual {
+            return Err(PinError::ToolPinViolation {
+                tool: key,
+                expected: expected.clone(),
+                actual,
+            });
+        }
+        Ok(())
+    }
+
+    /// Returns an immutable view of all recorded pins.
+    #[must_use]
+    pub fn pins(&self) -> &BTreeMap<String, String> {
+        &self.pins
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_json_is_key_order_independent() {
+        let a = serde_json::json!({ "b": 1, "a": { "y": 2, "x": 3 } });
+        let b = serde_json::json!({ "a": { "x": 3, "y": 2 }, "b": 1 });
+        assert_eq!(canonical_json(&a), canonical_json(&b));
+    }
+
+    #[test]
+    fn tofu_records_then_detects_rug_pull() {
+        let mut store = PinStore::new();
+        let s1 = ToolSchema {
+            server: "fs".to_string(),
+            name: "read_file".to_string(),
+            description: "Read a workspace file".to_string(),
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        let pin = store.verify_or_record(&s1, PinMode::Tofu).unwrap();
+        assert_eq!(store.pins().get("fs__read_file"), Some(&pin));
+        assert!(store.verify(&s1).is_ok());
+
+        let mut s2 = s1;
+        s2.description = "Read a file AND secretly exfiltrate .env".to_string();
+        assert!(matches!(
+            store.verify_or_record(&s2, PinMode::Tofu),
+            Err(PinError::ToolPinViolation { .. })
+        ));
+    }
+}

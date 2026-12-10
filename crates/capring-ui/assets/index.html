@@ -1,0 +1,1214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CapRing — Live Causal Taint Graph</title>
+  <style>
+    :root {
+      --bg: #090d12;
+      --bg-elev: #0f1620;
+      --bg-card: #131c28;
+      --bg-hover: #192434;
+      --border: #233044;
+      --text: #e2e8f0;
+      --muted: #8b9bb4;
+      --trusted: #22c55e;
+      --internal: #eab308;
+      --secret: #f97316;
+      --untrusted: #ef4444;
+      --blocked: #dc2626;
+      --accent: #38bdf8;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: radial-gradient(circle at top right, #111c2d 0%, var(--bg) 55%);
+      color: var(--text);
+      font-family: var(--sans);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 22px;
+      background: rgba(15, 22, 32, 0.92);
+      border-bottom: 1px solid var(--border);
+      backdrop-filter: blur(8px);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .brand-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: linear-gradient(135deg, #0ea5e9, #22c55e);
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      color: #061018;
+      font-family: var(--mono);
+      box-shadow: 0 0 18px rgba(56, 189, 248, 0.25);
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+    }
+
+    .brand-sub {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .header-badges {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-family: var(--mono);
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text);
+    }
+
+    .badge.ok {
+      border-color: rgba(34, 197, 94, 0.45);
+      background: rgba(34, 197, 94, 0.12);
+      color: #86efac;
+    }
+
+    .badge.warn {
+      border-color: rgba(234, 179, 8, 0.45);
+      background: rgba(234, 179, 8, 0.12);
+      color: #fde047;
+    }
+
+    .badge.danger {
+      border-color: rgba(220, 38, 38, 0.55);
+      background: rgba(220, 38, 38, 0.18);
+      color: #fca5a5;
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--muted);
+    }
+    .dot.live {
+      background: var(--trusted);
+      box-shadow: 0 0 8px var(--trusted);
+    }
+    .dot.reconnecting { background: var(--internal); }
+    .dot.offline { background: var(--blocked); }
+
+    main {
+      padding: 18px 22px 26px;
+      display: grid;
+      grid-template-columns: 1.55fr 1fr;
+      gap: 16px;
+      max-width: 1600px;
+      width: 100%;
+      margin: 0 auto;
+    }
+
+    @media (max-width: 1120px) {
+      main { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+    }
+
+    .card-header {
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(15, 22, 32, 0.65);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .card-title {
+      font-size: 13px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: #cbd5e1;
+      margin: 0;
+    }
+
+    .card-body {
+      padding: 14px 16px;
+    }
+
+    .meters-card {
+      grid-column: 1 / -1;
+    }
+
+    .meters-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(160px, 1fr));
+      gap: 12px;
+    }
+
+    @media (max-width: 1000px) {
+      .meters-grid { grid-template-columns: repeat(2, minmax(150px, 1fr)); }
+    }
+
+    .meter-box {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .meter-label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
+
+    .meter-value {
+      font-size: 18px;
+      font-weight: 700;
+      font-family: var(--mono);
+    }
+
+    .segments {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 5px;
+    }
+
+    .seg {
+      height: 7px;
+      border-radius: 999px;
+      background: #1e293b;
+      transition: background 0.2s ease, box-shadow 0.2s ease;
+    }
+
+    .seg.active-trusted { background: var(--trusted); box-shadow: 0 0 8px rgba(34, 197, 94, 0.5); }
+    .seg.active-mixed { background: var(--internal); box-shadow: 0 0 8px rgba(234, 179, 8, 0.5); }
+    .seg.active-internal { background: var(--internal); box-shadow: 0 0 8px rgba(234, 179, 8, 0.5); }
+    .seg.active-secret { background: var(--secret); box-shadow: 0 0 8px rgba(249, 115, 22, 0.5); }
+    .seg.active-untrusted { background: var(--untrusted); box-shadow: 0 0 8px rgba(239, 68, 68, 0.55); }
+
+    .lease-meta {
+      font-size: 12px;
+      font-family: var(--mono);
+      color: var(--muted);
+      word-break: break-word;
+    }
+
+    /* Graph Panel */
+    .graph-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .btn-sm {
+      background: var(--bg-elev);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 9px;
+      font-size: 12px;
+      font-family: var(--mono);
+      cursor: pointer;
+    }
+    .btn-sm:hover { background: var(--bg-hover); border-color: var(--accent); }
+
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding: 8px 16px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(9, 13, 18, 0.55);
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .swatch {
+      width: 10px;
+      height: 10px;
+      border-radius: 3px;
+    }
+
+    .graph-stage {
+      position: relative;
+      height: 440px;
+      background:
+        radial-gradient(circle at 50% 50%, rgba(56, 189, 248, 0.05), transparent 70%),
+        linear-gradient(to right, rgba(35, 48, 68, 0.25) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(35, 48, 68, 0.25) 1px, transparent 1px);
+      background-size: 100% 100%, 28px 28px, 28px 28px;
+      overflow: hidden;
+      cursor: grab;
+    }
+    .graph-stage:active { cursor: grabbing; }
+
+    svg#taint-graph {
+      width: 100%;
+      height: 100%;
+      display: block;
+      user-select: none;
+    }
+
+    .node-inspector {
+      border-top: 1px solid var(--border);
+      padding: 10px 16px;
+      background: var(--bg-elev);
+      font-size: 12px;
+      font-family: var(--mono);
+      min-height: 54px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .side-column {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .scroll-list {
+      max-height: 240px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .snap-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+    }
+
+    .snap-info {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      min-width: 0;
+    }
+
+    .snap-title {
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .snap-sub {
+      font-size: 11px;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+
+    .btn-rewind {
+      background: rgba(56, 189, 248, 0.14);
+      color: #7dd3fc;
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      border-radius: 7px;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .btn-rewind:hover { background: rgba(56, 189, 248, 0.24); }
+    .btn-rewind:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .rewind-banner {
+      margin-bottom: 10px;
+      padding: 8px 11px;
+      border-radius: 8px;
+      background: rgba(34, 197, 94, 0.12);
+      border: 1px solid rgba(34, 197, 94, 0.35);
+      color: #86efac;
+      font-size: 12px;
+      font-family: var(--mono);
+    }
+
+    .audit-list {
+      max-height: 280px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .audit-item {
+      padding: 9px 11px;
+      border-radius: 8px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .audit-item.blocked {
+      border-color: rgba(220, 38, 38, 0.55);
+      background: rgba(220, 38, 38, 0.08);
+    }
+
+    .audit-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-family: var(--mono);
+    }
+
+    .audit-reason {
+      color: #fca5a5;
+      font-size: 11px;
+      word-break: break-word;
+    }
+
+    .audit-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+
+    .pill {
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 10px;
+      font-family: var(--mono);
+      text-transform: uppercase;
+      border: 1px solid var(--border);
+    }
+    .pill-trusted { color: #86efac; border-color: rgba(34, 197, 94, 0.45); }
+    .pill-internal, .pill-mixed { color: #fde047; border-color: rgba(234, 179, 8, 0.45); }
+    .pill-secret { color: #fdba74; border-color: rgba(249, 115, 22, 0.45); }
+    .pill-untrusted, .pill-blocked { color: #fca5a5; border-color: rgba(239, 68, 68, 0.5); }
+
+    .empty-state {
+      color: var(--muted);
+      font-size: 12px;
+      font-family: var(--mono);
+      padding: 14px 4px;
+      text-align: center;
+    }
+
+    /* Step-up modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(4, 7, 11, 0.78);
+      backdrop-filter: blur(5px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 18px;
+      z-index: 100;
+    }
+    .modal-backdrop.open { display: flex; }
+
+    .modal {
+      width: 100%;
+      max-width: 560px;
+      background: var(--bg-card);
+      border: 1px solid rgba(249, 115, 22, 0.65);
+      border-radius: 14px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+      overflow: hidden;
+    }
+
+    .modal-header {
+      padding: 14px 18px;
+      background: rgba(249, 115, 22, 0.14);
+      border-bottom: 1px solid rgba(249, 115, 22, 0.35);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .modal-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+      color: #fdba74;
+    }
+
+    .modal-body {
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      font-size: 13px;
+    }
+
+    .modal-pre {
+      margin: 0;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 12px;
+      max-height: 190px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .modal-actions {
+      padding: 12px 18px 16px;
+      display: flex;
+      justify-content: flex-end;
+      gap: 10px;
+    }
+
+    .btn-deny {
+      background: rgba(220, 38, 38, 0.16);
+      border: 1px solid rgba(220, 38, 38, 0.55);
+      color: #fca5a5;
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-deny:hover { background: rgba(220, 38, 38, 0.28); }
+
+    .btn-approve {
+      background: rgba(34, 197, 94, 0.18);
+      border: 1px solid rgba(34, 197, 94, 0.55);
+      color: #86efac;
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-approve:hover { background: rgba(34, 197, 94, 0.3); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-mark">CR</div>
+      <div>
+        <h1>CapRing — Live Causal Taint Graph</h1>
+        <div class="brand-sub">Deterministic MCP Capability Kernel &amp; Information-Flow Monitor</div>
+      </div>
+    </div>
+    <div class="header-badges">
+      <span class="badge" id="localhost-badge">bind: 127.0.0.1</span>
+      <span class="badge" id="ws-badge"><span class="dot" id="ws-dot"></span><span id="ws-text">WS: CONNECTING</span></span>
+      <span class="badge ok" id="chain-badge">BLAKE3 Chain: VALID</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="card meters-card">
+      <div class="card-header">
+        <h2 class="card-title">Session Lattice &amp; Capability State</h2>
+        <span class="badge" id="event-count-badge">0 audit events</span>
+      </div>
+      <div class="card-body">
+        <div class="meters-grid">
+          <div class="meter-box">
+            <div class="meter-label">Confidentiality (Bell-LaPadula)</div>
+            <div class="meter-value" id="conf-value">Public</div>
+            <div class="segments" id="conf-segments">
+              <div class="seg"></div><div class="seg"></div><div class="seg"></div>
+            </div>
+          </div>
+          <div class="meter-box">
+            <div class="meter-label">Integrity (Biba)</div>
+            <div class="meter-value" id="integ-value">Trusted</div>
+            <div class="segments" id="integ-segments">
+              <div class="seg"></div><div class="seg"></div><div class="seg"></div>
+            </div>
+          </div>
+          <div class="meter-box">
+            <div class="meter-label">Vaulted Handles</div>
+            <div class="meter-value" id="vault-count">0</div>
+            <div class="lease-meta">Opaque &lt;&lt;CAP:v1:...&gt;&gt; secrets</div>
+          </div>
+          <div class="meter-box">
+            <div class="meter-label">Blocked Attacks</div>
+            <div class="meter-value" id="blocked-count">0</div>
+            <div class="lease-meta">Deterministic kernel denials</div>
+          </div>
+          <div class="meter-box">
+            <div class="meter-label">Active TaskLease</div>
+            <div class="meter-value" id="lease-id">None</div>
+            <div class="lease-meta" id="lease-details">Pre-taint scoped lease inactive</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <h2 class="card-title">Causal Taint DAG</h2>
+        <div class="graph-toolbar">
+          <button class="btn-sm" id="zoom-out-btn" type="button">-</button>
+          <button class="btn-sm" id="zoom-in-btn" type="button">+</button>
+          <button class="btn-sm" id="zoom-reset-btn" type="button">Reset View</button>
+        </div>
+      </div>
+      <div class="legend">
+        <span class="legend-item"><span class="swatch" style="background: var(--trusted)"></span>Trusted</span>
+        <span class="legend-item"><span class="swatch" style="background: var(--internal)"></span>Internal</span>
+        <span class="legend-item"><span class="swatch" style="background: var(--secret)"></span>Secret / Vaulted</span>
+        <span class="legend-item"><span class="swatch" style="background: var(--untrusted)"></span>Untrusted</span>
+        <span class="legend-item"><span class="swatch" style="background: var(--blocked)"></span>Blocked Attack (Shield)</span>
+      </div>
+      <div class="graph-stage" id="graph-stage">
+        <svg id="taint-graph" viewBox="0 0 920 440" preserveAspectRatio="xMidYMid meet">
+          <defs>
+            <marker id="arrow-normal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"></path>
+            </marker>
+            <marker id="arrow-blocked" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#dc2626"></path>
+            </marker>
+          </defs>
+          <g id="graph-viewport"></g>
+        </svg>
+      </div>
+      <div class="node-inspector" id="node-inspector">
+        <span>Hover or click any node to inspect causal taint metadata.</span>
+      </div>
+    </section>
+
+    <div class="side-column">
+      <section class="card">
+        <div class="card-header">
+          <h2 class="card-title">Workspace Snapshots</h2>
+          <span class="badge" id="snapshot-count-badge">0 checkpoints</span>
+        </div>
+        <div class="card-body">
+          <div id="rewind-status"></div>
+          <div class="scroll-list" id="snapshots-list">
+            <div class="empty-state">No pre-mutation snapshots recorded yet.</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2 class="card-title">Causal Audit Feed</h2>
+          <span class="badge" id="audit-feed-badge">live ledger</span>
+        </div>
+        <div class="card-body">
+          <div class="audit-list" id="audit-feed">
+            <div class="empty-state">Waiting for MCP tool evaluations...</div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <div class="modal-backdrop" id="step-up-modal" role="dialog" aria-modal="true" aria-labelledby="step-up-title">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 class="modal-title" id="step-up-title">Step-Up Authorization Required</h3>
+        <span class="badge warn" id="step-up-queue-badge">1 pending</span>
+      </div>
+      <div class="modal-body">
+        <div><strong>Tool:</strong> <span id="step-up-tool" style="font-family: var(--mono)"></span></div>
+        <div><strong>Reason:</strong> <span id="step-up-reason" style="color: #fca5a5"></span></div>
+        <div><strong>Redacted Arguments:</strong></div>
+        <pre class="modal-pre" id="step-up-args"></pre>
+        <div class="lease-meta" id="step-up-created"></div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn-deny" id="step-up-deny-btn" type="button">Deny</button>
+        <button class="btn-approve" id="step-up-approve-btn" type="button">Approve Once</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const SVG_NS = "http://www.w3.org/2000/svg";
+      const STATUS_COLORS = {
+        trusted: "#22c55e",
+        internal: "#eab308",
+        secret: "#f97316",
+        untrusted: "#ef4444",
+        blocked: "#dc2626"
+      };
+
+      let currentState = null;
+      let selectedNodeId = null;
+      let panX = 0;
+      let panY = 0;
+      let zoom = 1;
+      let isDragging = false;
+      let dragStart = { x: 0, y: 0 };
+      let ws = null;
+      let reconnectDelay = 500;
+
+      const el = (id) => document.getElementById(id);
+      const ALLOWED_PILLS = new Set(["trusted", "internal", "mixed", "secret", "untrusted", "blocked"]);
+
+      function pillClass(value) {
+        return ALLOWED_PILLS.has(value) ? "pill pill-" + value : "pill";
+      }
+
+      function makeTextEl(tag, text, className) {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        node.textContent = String(text);
+        return node;
+      }
+
+      function titleCase(str) {
+        if (!str) return "";
+        return str.charAt(0).toUpperCase() + str.slice(1);
+      }
+
+      function setWsStatus(state) {
+        const dot = el("ws-dot");
+        const text = el("ws-text");
+        const badge = el("ws-badge");
+        dot.className = "dot " + state;
+        badge.className = "badge " + (state === "live" ? "ok" : state === "reconnecting" ? "warn" : "danger");
+        text.textContent = state === "live" ? "WS: LIVE" : state === "reconnecting" ? "WS: RECONNECTING" : "WS: OFFLINE";
+      }
+
+      function renderMeters(state) {
+        const conf = state.confidentiality || "public";
+        const integ = state.integrity || "trusted";
+
+        el("conf-value").textContent = titleCase(conf);
+        el("conf-value").style.color =
+          conf === "secret" ? "var(--secret)" : conf === "internal" ? "var(--internal)" : "var(--trusted)";
+
+        const confSegs = el("conf-segments").children;
+        const confLevel = conf === "secret" ? 3 : conf === "internal" ? 2 : 1;
+        const confClass = conf === "secret" ? "active-secret" : conf === "internal" ? "active-internal" : "active-trusted";
+        for (let i = 0; i < 3; i++) {
+          confSegs[i].className = "seg" + (i < confLevel ? " " + confClass : "");
+        }
+
+        el("integ-value").textContent = titleCase(integ);
+        el("integ-value").style.color =
+          integ === "untrusted" ? "var(--untrusted)" : integ === "mixed" ? "var(--internal)" : "var(--trusted)";
+
+        const integSegs = el("integ-segments").children;
+        const integLevel = integ === "trusted" ? 3 : integ === "mixed" ? 2 : 1;
+        const integClass = integ === "trusted" ? "active-trusted" : integ === "mixed" ? "active-mixed" : "active-untrusted";
+        for (let i = 0; i < 3; i++) {
+          integSegs[i].className = "seg" + (i < integLevel ? " " + integClass : "");
+        }
+
+        el("vault-count").textContent = String(state.vaulted_handle_count || 0);
+        el("blocked-count").textContent = String(state.blocked_count || 0);
+        el("blocked-count").style.color = (state.blocked_count || 0) > 0 ? "var(--blocked)" : "var(--text)";
+
+        if (state.active_lease) {
+          el("lease-id").textContent = state.active_lease.id;
+          el("lease-id").style.color = "var(--trusted)";
+          const tools = (state.active_lease.allowed_tools || []).join(", ") || "*";
+          const paths = (state.active_lease.allowed_paths || []).join(", ") || "none";
+          el("lease-details").textContent = `tools=[${tools}] paths=[${paths}]`;
+        } else {
+          el("lease-id").textContent = "None";
+          el("lease-id").style.color = "var(--muted)";
+          el("lease-details").textContent = "Pre-taint scoped lease inactive";
+        }
+
+        const chainBadge = el("chain-badge");
+        if (state.audit_chain_valid) {
+          chainBadge.className = "badge ok";
+          chainBadge.textContent = "BLAKE3 Chain: VALID";
+        } else {
+          chainBadge.className = "badge danger";
+          chainBadge.textContent = "BLAKE3 Chain: TAMPERED";
+        }
+
+        el("event-count-badge").textContent = `${state.audit_event_count || 0} audit events`;
+      }
+
+      function applyViewportTransform() {
+        const vp = el("graph-viewport");
+        if (vp) {
+          vp.setAttribute("transform", `translate(${panX}, ${panY}) scale(${zoom})`);
+        }
+      }
+
+      function inspectNode(node, state) {
+        selectedNodeId = node ? node.id : null;
+        const inspector = el("node-inspector");
+        if (!node) {
+          inspector.replaceChildren(
+            makeTextEl("span", "Hover or click any node to inspect causal taint metadata.")
+          );
+          return;
+        }
+        const incoming = (state.edges || []).filter((e) => e.to === node.id).length;
+        const outgoing = (state.edges || []).filter((e) => e.from === node.id).length;
+
+        const left = document.createElement("span");
+        left.append(
+          makeTextEl("strong", node.label || ""),
+          document.createTextNode(` (${node.kind || ""}) · id=`),
+          makeTextEl("code", node.id || "")
+        );
+
+        const right = document.createElement("span");
+        right.append(
+          document.createTextNode("conf="),
+          makeTextEl("span", node.confidentiality || "", pillClass(node.confidentiality)),
+          document.createTextNode(" integ="),
+          makeTextEl("span", node.integrity || "", pillClass(node.integrity)),
+          document.createTextNode(" status="),
+          makeTextEl("span", node.status || "", pillClass(node.status)),
+          document.createTextNode(` edges=${incoming} in / ${outgoing} out`)
+        );
+
+        inspector.replaceChildren(left, right);
+      }
+
+      function svgEl(tag, attrs = {}) {
+        const node = document.createElementNS(SVG_NS, tag);
+        for (const [k, v] of Object.entries(attrs)) {
+          node.setAttribute(k, String(v));
+        }
+        return node;
+      }
+
+      function renderGraph(state) {
+        const vp = el("graph-viewport");
+        vp.replaceChildren();
+        applyViewportTransform();
+
+        const nodes = state.nodes || [];
+        const edges = state.edges || [];
+        if (nodes.length === 0) {
+          const emptyText = svgEl("text", {
+            x: 460,
+            y: 220,
+            "text-anchor": "middle",
+            fill: "#8b9bb4",
+            "font-size": 14,
+            "font-family": "monospace"
+          });
+          emptyText.textContent = "Session idle — waiting for tool calls...";
+          vp.appendChild(emptyText);
+          return;
+        }
+
+        const sources = nodes.filter((n) => n.kind === "source");
+        const sessions = nodes.filter((n) => n.kind === "session");
+        const actions = nodes.filter((n) => n.kind !== "source" && n.kind !== "session");
+
+        const positions = new Map();
+        const layoutColumn = (list, x, height) => {
+          const count = list.length;
+          const step = count > 0 ? height / (count + 1) : height / 2;
+          list.forEach((n, idx) => {
+            positions.set(n.id, { x, y: Math.max(46, (idx + 1) * step) });
+          });
+        };
+
+        const canvasHeight = Math.max(420, Math.max(sources.length, actions.length) * 68 + 60);
+        layoutColumn(sources, 155, canvasHeight);
+        layoutColumn(sessions.length ? sessions : [nodes[0]], 460, canvasHeight);
+        layoutColumn(actions, 765, canvasHeight);
+
+        // Render edges first
+        for (const edge of edges) {
+          const fromPos = positions.get(edge.from);
+          const toPos = positions.get(edge.to);
+          if (!fromPos || !toPos) continue;
+
+          const x1 = fromPos.x + 76;
+          const y1 = fromPos.y;
+          const x2 = toPos.x - 76;
+          const y2 = toPos.y;
+          const mx = (x1 + x2) / 2;
+          const d = `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
+
+          const path = svgEl("path", {
+            d,
+            fill: "none",
+            stroke: edge.blocked ? "#dc2626" : "#475569",
+            "stroke-width": edge.blocked ? 2.4 : 1.7,
+            "stroke-dasharray": edge.blocked ? "6 4" : "none",
+            "marker-end": edge.blocked ? "url(#arrow-blocked)" : "url(#arrow-normal)"
+          });
+          vp.appendChild(path);
+
+          if (edge.label) {
+            const labelText = edge.label.length > 22 ? edge.label.slice(0, 21) + "…" : edge.label;
+            const lbl = svgEl("text", {
+              x: mx,
+              y: (y1 + y2) / 2 - 6,
+              "text-anchor": "middle",
+              fill: edge.blocked ? "#fca5a5" : "#94a3b8",
+              "font-size": 10,
+              "font-family": "monospace"
+            });
+            lbl.textContent = labelText;
+            vp.appendChild(lbl);
+          }
+        }
+
+        // Render nodes
+        for (const node of nodes) {
+          const pos = positions.get(node.id);
+          if (!pos) continue;
+          const color = STATUS_COLORS[node.status] || "#64748b";
+          const isBlocked = node.status === "blocked" || node.kind === "blocked";
+          const isSelected = selectedNodeId === node.id;
+
+          const g = svgEl("g", {
+            transform: `translate(${pos.x - 76}, ${pos.y - 22})`,
+            style: "cursor: pointer;"
+          });
+
+          const rect = svgEl("rect", {
+            width: 152,
+            height: 44,
+            rx: 9,
+            fill: isBlocked ? "rgba(127, 29, 29, 0.55)" : "#0f172a",
+            stroke: isSelected ? "#38bdf8" : color,
+            "stroke-width": isSelected ? 2.6 : 1.8
+          });
+          g.appendChild(rect);
+
+          if (isBlocked) {
+            const shield = svgEl("path", {
+              d: "M16 12 L23 15 V21 C23 25.5 19.8 29 16 31 C12.2 29 9 25.5 9 21 V15 Z",
+              fill: "#dc2626",
+              stroke: "#fecaca",
+              "stroke-width": 1.1
+            });
+            g.appendChild(shield);
+          } else {
+            const dot = svgEl("circle", {
+              cx: 16,
+              cy: 22,
+              r: 5,
+              fill: color
+            });
+            g.appendChild(dot);
+          }
+
+          const shortLabel = node.label.length > 16 ? node.label.slice(0, 15) + "…" : node.label;
+          const title = svgEl("text", {
+            x: 29,
+            y: 19,
+            fill: "#f1f5f9",
+            "font-size": 11.5,
+            "font-weight": 700,
+            "font-family": "monospace"
+          });
+          title.textContent = shortLabel;
+          g.appendChild(title);
+
+          const sub = svgEl("text", {
+            x: 29,
+            y: 34,
+            fill: isBlocked ? "#fca5a5" : "#94a3b8",
+            "font-size": 9.5,
+            "font-family": "monospace"
+          });
+          sub.textContent = `${node.kind} · ${node.status}`;
+          g.appendChild(sub);
+
+          g.addEventListener("mouseenter", () => inspectNode(node, state));
+          g.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            inspectNode(node, state);
+            renderGraph(state);
+          });
+
+          vp.appendChild(g);
+        }
+      }
+
+      async function rewindSnapshot(id, btn) {
+        btn.disabled = true;
+        btn.textContent = "Rewinding...";
+        const statusEl = el("rewind-status");
+        try {
+          const res = await fetch(`/api/rewind/${encodeURIComponent(id)}`, { method: "POST" });
+          const body = await res.json();
+          if (!res.ok) {
+            statusEl.replaceChildren(
+              makeTextEl("div", `Rewind failed: ${body.error || res.statusText}`, "audit-item blocked")
+            );
+          } else {
+            const restored = (body.restored_files || []).length;
+            const deleted = (body.deleted_files || []).length;
+            const banner = document.createElement("div");
+            banner.className = "rewind-banner";
+            banner.append(
+              document.createTextNode("Rewound to "),
+              makeTextEl("strong", body.snapshot_id || ""),
+              document.createTextNode(`: ${restored} restored, ${deleted} deleted, ${body.unchanged_files || 0} unchanged.`)
+            );
+            statusEl.replaceChildren(banner);
+          }
+        } catch (err) {
+          statusEl.replaceChildren(
+            makeTextEl("div", `Rewind error: ${err && err.message ? err.message : String(err)}`, "audit-item blocked")
+          );
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "Rewind Workspace";
+        }
+      }
+
+      function renderSnapshots(state) {
+        const list = el("snapshots-list");
+        const snaps = state.snapshots || [];
+        el("snapshot-count-badge").textContent = `${snaps.length} checkpoint${snaps.length === 1 ? "" : "s"}`;
+
+        const statusEl = el("rewind-status");
+        if (state.last_rewind && !statusEl.hasChildNodes()) {
+          const banner = document.createElement("div");
+          banner.className = "rewind-banner";
+          banner.append(
+            document.createTextNode("Last rewind: "),
+            makeTextEl("strong", state.last_rewind)
+          );
+          statusEl.replaceChildren(banner);
+        }
+
+        if (snaps.length === 0) {
+          list.replaceChildren(makeTextEl("div", "No pre-mutation snapshots recorded yet.", "empty-state"));
+          return;
+        }
+
+        list.replaceChildren();
+        for (const snap of [...snaps].reverse()) {
+          const row = document.createElement("div");
+          row.className = "snap-row";
+          const info = document.createElement("div");
+          info.className = "snap-info";
+          info.append(
+            makeTextEl("div", `Turn #${snap.turn_id} · ${snap.tool_name}`, "snap-title"),
+            makeTextEl("div", `id=${snap.id} · ${snap.file_count} files · ${snap.timestamp}`, "snap-sub")
+          );
+          const btn = makeTextEl("button", "Rewind Workspace", "btn-rewind");
+          btn.type = "button";
+          btn.addEventListener("click", () => rewindSnapshot(snap.id, btn));
+          row.append(info, btn);
+          list.appendChild(row);
+        }
+      }
+
+      function renderAuditFeed(state) {
+        const feed = el("audit-feed");
+        const events = state.recent_events || [];
+        if (events.length === 0) {
+          feed.replaceChildren(makeTextEl("div", "Waiting for MCP tool evaluations...", "empty-state"));
+          return;
+        }
+        feed.replaceChildren();
+        for (const ev of [...events].reverse()) {
+          const isBlocked = ev.event_type === "tool_blocked" || ev.decision === "deny";
+          const item = document.createElement("div");
+          item.className = "audit-item" + (isBlocked ? " blocked" : "");
+
+          const top = document.createElement("div");
+          top.className = "audit-top";
+          const titleSpan = document.createElement("span");
+          titleSpan.append(
+            document.createTextNode(`#${ev.seq} `),
+            makeTextEl("strong", ev.tool || "")
+          );
+          const pill = makeTextEl("span", ev.event_type || "", "pill " + (isBlocked ? "pill-blocked" : "pill-trusted"));
+          top.append(titleSpan, pill);
+          item.appendChild(top);
+
+          if (ev.reason) {
+            item.appendChild(makeTextEl("div", ev.reason, "audit-reason"));
+          }
+
+          const meta = document.createElement("div");
+          meta.className = "audit-meta";
+          meta.append(
+            makeTextEl("span", `conf=${ev.confidentiality || ""}`),
+            makeTextEl("span", `integ=${ev.integrity || ""}`),
+            makeTextEl("span", `hash=${ev.hash_prefix || ""}`)
+          );
+          item.appendChild(meta);
+          feed.appendChild(item);
+        }
+      }
+
+      async function resolveStepUp(id, action) {
+        try {
+          await fetch(`/api/step-up/${encodeURIComponent(id)}/${action}`, { method: "POST" });
+        } catch (_) {
+          // Next state push/poll will reconcile
+        }
+      }
+
+      function renderStepUpModal(state) {
+        const modal = el("step-up-modal");
+        const pending = state.pending_approvals || [];
+        if (pending.length === 0) {
+          modal.classList.remove("open");
+          return;
+        }
+        const first = pending[0];
+        el("step-up-queue-badge").textContent = `${pending.length} pending`;
+        el("step-up-tool").textContent = first.tool;
+        el("step-up-reason").textContent = first.reason;
+        el("step-up-args").textContent = JSON.stringify(first.redacted_args, null, 2);
+        el("step-up-created").textContent = `Request ID: ${first.id} · Created: ${first.created_at}`;
+
+        el("step-up-approve-btn").onclick = () => resolveStepUp(first.id, "approve");
+        el("step-up-deny-btn").onclick = () => resolveStepUp(first.id, "deny");
+        modal.classList.add("open");
+      }
+
+      function renderAll(state) {
+        currentState = state;
+        renderMeters(state);
+        renderGraph(state);
+        renderSnapshots(state);
+        renderAuditFeed(state);
+        renderStepUpModal(state);
+      }
+
+      async function fetchInitialState() {
+        try {
+          const res = await fetch("/api/state");
+          if (res.ok) {
+            renderAll(await res.json());
+          }
+        } catch (_) {
+          // WebSocket will populate on connect
+        }
+      }
+
+      function connectWs() {
+        const proto = location.protocol === "https:" ? "wss:" : "ws:";
+        ws = new WebSocket(`${proto}//${location.host}/ws`);
+        ws.onopen = () => {
+          reconnectDelay = 500;
+          setWsStatus("live");
+        };
+        ws.onmessage = (event) => {
+          try {
+            renderAll(JSON.parse(event.data));
+          } catch (_) {}
+        };
+        ws.onclose = () => {
+          setWsStatus("reconnecting");
+          setTimeout(connectWs, reconnectDelay);
+          reconnectDelay = Math.min(reconnectDelay * 1.5, 5000);
+        };
+        ws.onerror = () => {
+          setWsStatus("offline");
+        };
+      }
+
+      // Pan & Zoom handlers
+      const stage = el("graph-stage");
+      stage.addEventListener("mousedown", (e) => {
+        isDragging = true;
+        dragStart = { x: e.clientX - panX, y: e.clientY - panY };
+      });
+      window.addEventListener("mousemove", (e) => {
+        if (!isDragging) return;
+        panX = e.clientX - dragStart.x;
+        panY = e.clientY - dragStart.y;
+        applyViewportTransform();
+      });
+      window.addEventListener("mouseup", () => { isDragging = false; });
+
+      stage.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.1 : 0.9;
+        zoom = Math.min(2.4, Math.max(0.45, zoom * factor));
+        applyViewportTransform();
+      }, { passive: false });
+
+      el("zoom-in-btn").addEventListener("click", () => {
+        zoom = Math.min(2.4, zoom * 1.15);
+        applyViewportTransform();
+      });
+      el("zoom-out-btn").addEventListener("click", () => {
+        zoom = Math.max(0.45, zoom / 1.15);
+        applyViewportTransform();
+      });
+      el("zoom-reset-btn").addEventListener("click", () => {
+        panX = 0;
+        panY = 0;
+        zoom = 1;
+        applyViewportTransform();
+      });
+
+      fetchInitialState();
+      connectWs();
+    })();
+  </script>
+</body>
+</html>

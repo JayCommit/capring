@@ -1,0 +1,143 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build mock MCP binary
+        run: cargo build --bin capring-mock-mcp
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Run CLI demo
+        run: cargo run -p capring-cli -- demo
+
+  release:
+    name: Release (${{ matrix.target }})
+    needs: check
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            ext: ""
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            ext: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: ".exe"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }} -p capring-cli --bin capring
+
+      - name: Package release archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="capring-${{ github.ref_name }}-${{ matrix.target }}"
+          archive="${name}.tar.gz"
+          stage="${{ runner.temp }}/${name}"
+          rm -rf "${stage}"
+          mkdir -p "${stage}/examples"
+          cp "target/${{ matrix.target }}/release/capring${{ matrix.ext }}" "${stage}/"
+          cp README.md LICENSE-MIT LICENSE-APACHE "${stage}/"
+          cp examples/capring.toml "${stage}/examples/"
+          tar -C "${{ runner.temp }}" -czf "${archive}" "${name}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${archive}" > "${archive}.sha256"
+          else
+            shasum -a 256 "${archive}" > "${archive}.sha256"
+          fi
+
+      - name: Package release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "capring-${{ github.ref_name }}-${{ matrix.target }}"
+          $archive = "$name.zip"
+          $stage = Join-Path "${{ runner.temp }}" $name
+          if (Test-Path $stage) {
+            Remove-Item -Recurse -Force $stage
+          }
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "examples") | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\capring${{ matrix.ext }}" $stage
+          Copy-Item "README.md", "LICENSE-MIT", "LICENSE-APACHE" $stage
+          Copy-Item "examples\capring.toml" (Join-Path $stage "examples")
+          Compress-Archive -Path $stage -DestinationPath $archive -Force
+          $hash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          $checksumPath = Join-Path (Get-Location) "$archive.sha256"
+          [System.IO.File]::WriteAllText($checksumPath, "$hash  $archive`n")
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: capring-${{ github.ref_name }}-${{ matrix.target }}
+          path: capring-${{ github.ref_name }}-${{ matrix.target }}.*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: capring-${{ github.ref_name }}-${{ matrix.target }}.*

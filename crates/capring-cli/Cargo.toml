@@ -1,0 +1,33 @@
+[package]
+name = "capring-cli"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "capring"
+path = "src/main.rs"
+
+[[test]]
+name = "redteam_integration"
+path = "../../tests/redteam_integration.rs"
+
+[dependencies]
+capring-core = { path = "../capring-core" }
+capring-snapshot = { path = "../capring-snapshot" }
+capring-ui = { path = "../capring-ui" }
+capring-mux = { path = "../capring-mux" }
+capring-mock-mcp = { path = "../capring-mock-mcp" }
+clap.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tempfile.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+hex.workspace = true
+reqwest.workspace = true
