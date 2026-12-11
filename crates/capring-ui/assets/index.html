@@ -558,6 +558,7 @@
       </div>
     </div>
     <div class="header-badges">
+      <button type="button" class="badge" id="export-report-btn" style="cursor:pointer;">Export Report</button>
       <span class="badge" id="localhost-badge">bind: 127.0.0.1</span>
       <span class="badge" id="ws-badge"><span class="dot" id="ws-dot"></span><span id="ws-text">WS: CONNECTING</span></span>
       <span class="badge ok" id="chain-badge">BLAKE3 Chain: VALID</span>
@@ -898,6 +899,11 @@
             "stroke-dasharray": edge.blocked ? "6 4" : "none",
             "marker-end": edge.blocked ? "url(#arrow-blocked)" : "url(#arrow-normal)"
           });
+          path.style.cursor = "pointer";
+          path.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            inspectEdge(edge);
+          });
           vp.appendChild(path);
 
           if (edge.label) {
@@ -908,9 +914,14 @@
               "text-anchor": "middle",
               fill: edge.blocked ? "#fca5a5" : "#94a3b8",
               "font-size": 10,
-              "font-family": "monospace"
+              "font-family": "monospace",
+              style: "cursor: pointer;"
             });
             lbl.textContent = labelText;
+            lbl.addEventListener("click", (ev) => {
+              ev.stopPropagation();
+              inspectEdge(edge);
+            });
             vp.appendChild(lbl);
           }
         }
@@ -989,6 +1000,51 @@
         }
       }
 
+      function inspectEdge(edge) {
+        const box = el("node-inspector");
+        if (!box) return;
+        const statusText = edge.blocked ? "BLOCKED" : "ALLOWED / FLOW";
+        box.replaceChildren(
+          makeTextEl("strong", `Causal Edge: ${edge.from} -> ${edge.to}`),
+          document.createTextNode(` | ${statusText} | label=${edge.label || "flow"}`)
+        );
+      }
+
+      async function previewSnapshotDiff(id, btn) {
+        btn.disabled = true;
+        btn.textContent = "Diffing...";
+        const statusEl = el("rewind-status");
+        try {
+          const res = await fetch(`/api/snapshots/${encodeURIComponent(id)}/diff`);
+          const body = await res.json();
+          if (!res.ok) {
+            statusEl.replaceChildren(
+              makeTextEl("div", `Diff preview failed: ${body.error || res.statusText}`, "audit-item blocked")
+            );
+          } else {
+            const toDelete = body.added || [];
+            const toRestore = [...(body.modified || []), ...(body.deleted || [])];
+            const banner = document.createElement("div");
+            banner.className = "rewind-banner";
+            banner.append(
+              makeTextEl("strong", `Diff Preview (${id}): `),
+              document.createTextNode(
+                `${toRestore.length} file(s) to restore [${toRestore.join(", ") || "none"}], ` +
+                `${toDelete.length} new file(s) to remove [${toDelete.join(", ") || "none"}].`
+              )
+            );
+            statusEl.replaceChildren(banner);
+          }
+        } catch (err) {
+          statusEl.replaceChildren(
+            makeTextEl("div", `Diff error: ${err && err.message ? err.message : String(err)}`, "audit-item blocked")
+          );
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "Preview Diff";
+        }
+      }
+
       async function rewindSnapshot(id, btn) {
         btn.disabled = true;
         btn.textContent = "Rewinding...";
@@ -1053,10 +1109,17 @@
             makeTextEl("div", `Turn #${snap.turn_id} · ${snap.tool_name}`, "snap-title"),
             makeTextEl("div", `id=${snap.id} · ${snap.file_count} files · ${snap.timestamp}`, "snap-sub")
           );
+          const actions = document.createElement("div");
+          actions.style.display = "flex";
+          actions.style.gap = "6px";
+          const diffBtn = makeTextEl("button", "Preview Diff", "btn-rewind");
+          diffBtn.type = "button";
+          diffBtn.addEventListener("click", () => previewSnapshotDiff(snap.id, diffBtn));
           const btn = makeTextEl("button", "Rewind Workspace", "btn-rewind");
           btn.type = "button";
           btn.addEventListener("click", () => rewindSnapshot(snap.id, btn));
-          row.append(info, btn);
+          actions.append(diffBtn, btn);
+          row.append(info, actions);
           list.appendChild(row);
         }
       }
@@ -1205,6 +1268,25 @@
         zoom = 1;
         applyViewportTransform();
       });
+
+      const exportBtn = el("export-report-btn");
+      if (exportBtn) {
+        exportBtn.addEventListener("click", async () => {
+          try {
+            const res = await fetch("/api/report");
+            if (!res.ok) return;
+            const blob = await res.blob();
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = "capring-incident-report.json";
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            URL.revokeObjectURL(url);
+          } catch (_) {}
+        });
+      }
 
       fetchInitialState();
       connectWs();

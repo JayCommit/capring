@@ -262,9 +262,10 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "capring-cli"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "anyhow",
+ "axum",
  "base64 0.22.1",
  "capring-core",
  "capring-mock-mcp",
@@ -274,6 +275,7 @@ dependencies = [
  "clap",
  "hex",
  "reqwest",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -284,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "capring-core"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -305,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "capring-mock-mcp"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -315,9 +317,10 @@ dependencies = [
 
 [[package]]
 name = "capring-mux"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "capring-core",
  "capring-snapshot",
  "capring-ui",
@@ -332,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "capring-snapshot"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "blake3",
  "chrono",
@@ -344,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "capring-ui"
-version = "0.1.0"
+version = "0.0.2"
 dependencies = [
  "axum",
  "capring-core",

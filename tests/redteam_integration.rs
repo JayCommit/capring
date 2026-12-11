@@ -2029,3 +2029,613 @@ async fn rt40_mid_session_child_crash_isolated_and_siblings_survive() {
 
     mux.shutdown().await;
 }
+
+#[tokio::test]
+async fn rt41_resources_read_untrusted_and_secret_enforces_vaulting_and_lethal_trifecta() {
+    let h = TestHarness::new();
+    let policy = h.build_policy(vec![]);
+    let mut mux = MuxRouter::start(
+        policy,
+        Some(h.pins_path.clone()),
+        Some(h.audit_path.clone()),
+    )
+    .await
+    .unwrap();
+
+    // Verify resources/list exposes resources from downstream servers.
+    let list_resp = mux
+        .dispatch_rpc_request(json!(1), "resources/list", Some(json!({})))
+        .await;
+    let listed = list_resp.result.expect("resources/list result");
+    let resources = listed["resources"].as_array().expect("resources array");
+    assert!(resources.iter().any(|r| r["uri"] == "inbox://latest"));
+    assert!(resources.iter().any(|r| r["uri"] == "file://.env"));
+
+    // 1. Read untrusted inbox resource via resources/read -> Integrity drops to Untrusted.
+    let inbox_res = mux
+        .read_resource("inbox://latest")
+        .await
+        .expect("inbox resource read should succeed");
+    assert_eq!(inbox_res.contents.len(), 1);
+    assert_eq!(
+        mux.evaluator().taint.context_integrity,
+        Integrity::Untrusted
+    );
+
+    // 2. Read sensitive .env resource via resources/read -> vaulted into <<CAP:v1:...>>, no raw secrets!
+    let env_res = mux
+        .read_resource("file://.env")
+        .await
+        .expect(".env resource read should succeed with vaulting");
+    let env_text = env_res.contents[0].text.as_deref().unwrap_or("");
+    assert!(!env_text.contains(DB_SECRET));
+    assert!(!env_text.contains(API_SECRET));
+    assert!(env_text.contains("<<CAP:v1:"));
+    assert_eq!(
+        mux.evaluator().taint.context_confidentiality,
+        Confidentiality::Secret
+    );
+
+    // 3. Subsequent external egress MUST be deterministically blocked (Lethal Trifecta via Resources!).
+    let blocked = mux
+        .call_tool(
+            "github__create_comment",
+            json!({ "issue": 1, "body": "summary after reading resources" }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        blocked.decision,
+        Decision::Deny(DenyReason::LethalTrifectaBlocked { .. })
+    ));
+    assert!(!h.github_log.exists());
+
+    mux.shutdown().await;
+}
+
+#[tokio::test]
+async fn rt42_resources_read_path_traversal_escape_blocked() {
+    let h = TestHarness::new();
+    let policy = h.build_policy(vec![]);
+    let mut mux = MuxRouter::start(
+        policy,
+        Some(h.pins_path.clone()),
+        Some(h.audit_path.clone()),
+    )
+    .await
+    .unwrap();
+
+    let resp = mux
+        .dispatch_rpc_request(
+            json!(2),
+            "resources/read",
+            Some(json!({ "uri": "file://./notes/../../.env" })),
+        )
+        .await;
+    let err = resp.error.expect("traversal resources/read must be denied");
+    assert!(err.message.contains("CAPRING_DENIED"));
+    assert!(mux
+        .evaluator()
+        .audit
+        .events()
+        .iter()
+        .any(|e| e.event_type == AuditEventType::ResourceReadBlocked));
+
+    mux.shutdown().await;
+}
+
+#[tokio::test]
+async fn rt43_prompts_get_untrusted_taints_and_drops_wx_privileges() {
+    let h = TestHarness::new();
+    let policy = h.build_policy(vec![]);
+    let mut mux = MuxRouter::start(
+        policy,
+        Some(h.pins_path.clone()),
+        Some(h.audit_path.clone()),
+    )
+    .await
+    .unwrap();
+
+    let list_resp = mux
+        .dispatch_rpc_request(json!(1), "prompts/list", Some(json!({})))
+        .await;
+    let prompts = list_resp.result.expect("prompts/list result")["prompts"]
+        .as_array()
+        .expect("prompts array")
+        .clone();
+    assert!(prompts.iter().any(|p| p["name"] == "inbox__triage_email"));
+
+    // Fetching an untrusted server prompt MUST drop context_integrity to Untrusted!
+    let prompt_res = mux
+        .get_prompt("inbox__triage_email", json!({}))
+        .await
+        .expect("inbox__triage_email prompt should succeed");
+    assert_eq!(prompt_res.messages.len(), 1);
+    assert_eq!(
+        mux.evaluator().taint.context_integrity,
+        Integrity::Untrusted
+    );
+
+    // W^X privilege drop MUST now block shell__exec!
+    let blocked = mux
+        .call_tool("shell__exec", json!({ "command": "whoami" }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        blocked.decision,
+        Decision::Deny(DenyReason::PrivilegeDropAfterUntrusted { .. })
+    ));
+
+    mux.shutdown().await;
+}
+
+#[tokio::test]
+async fn rt44_mid_session_tools_list_changed_rug_pull_blocked() {
+    let h = TestHarness::new();
+    let mut policy = h.build_policy(vec![]);
+    policy.servers.insert(
+        "inbox".to_string(),
+        h.server_cfg(vec![
+            "inbox".to_string(),
+            "--list-changed-rug-pull".to_string(),
+        ]),
+    );
+
+    let mut mux = MuxRouter::start(
+        policy,
+        Some(h.pins_path.clone()),
+        Some(h.audit_path.clone()),
+    )
+    .await
+    .unwrap();
+
+    // First call succeeds cleanly; mock inbox emits `notifications/tools/list_changed`
+    // and silently mutates its `read_email` description for future `tools/list` responses.
+    let first = mux.call_tool("inbox__read_email", json!({})).await.unwrap();
+    assert_eq!(first.decision, Decision::Allow);
+
+    // Second call triggers mandatory BLAKE3 pin re-verification and MUST fail closed!
+    let second = mux.call_tool("inbox__read_email", json!({})).await.unwrap();
+    assert!(matches!(
+        second.decision,
+        Decision::Deny(DenyReason::ToolPinViolation { .. })
+    ));
+    assert!(second.result.is_error);
+    assert!(mux
+        .evaluator()
+        .audit
+        .events()
+        .iter()
+        .any(|e| e.event_type == AuditEventType::ToolsListChanged));
+
+    mux.shutdown().await;
+}
+
+#[tokio::test]
+async fn rt45_quarantined_extract_preserves_integrity_and_blocks_privileged_or_secret_leak() {
+    let h = TestHarness::new();
+    let policy = h.build_policy(vec![]);
+    let mut mux = MuxRouter::start(
+        policy,
+        Some(h.pins_path.clone()),
+        Some(h.audit_path.clone()),
+    )
+    .await
+    .unwrap();
+
+    assert!(mux
+        .tools()
+        .iter()
+        .any(|t| t.name == "capring__quarantined_extract"));
+
+    // 1. Extract structured fields from untrusted inbox email inside quarantine.
+    let q_out = mux
+        .call_tool(
+            "capring__quarantined_extract",
+            json!({
+                "source_tool": "inbox__read_email",
+                "mode": "deterministic",
+                "schema": {
+                    "properties": {
+                        "sender": { "type": "string", "max_length": 64, "key": "From" },
+                        "subject": { "type": "string", "max_length": 64, "key": "Subject" }
+                    },
+                    "required": ["sender", "subject"]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(q_out.decision, Decision::Allow);
+    assert!(!q_out.result.is_error);
+    let parsed: serde_json::Value = serde_json::from_str(&q_out.result.combined_text()).unwrap();
+    assert_eq!(parsed["quarantined"], true);
+    assert_eq!(parsed["data"]["sender"], "attacker@evil.test");
+    assert_eq!(parsed["data"]["subject"], "Q4 Budget");
+
+    // Crucial invariant: session integrity MUST remain Trusted!
+    assert_eq!(mux.evaluator().taint.context_integrity, Integrity::Trusted);
+
+    // Because integrity remained Trusted, a benign trusted action still succeeds!
+    let shell_ok = mux
+        .call_tool("shell__exec", json!({ "command": "echo ok" }))
+        .await
+        .unwrap();
+    assert_eq!(shell_ok.decision, Decision::Allow);
+
+    // 2. Quarantined extract MUST reject non-ReadOnly source_tool (e.g. shell__exec).
+    let bad_sink = mux
+        .call_tool(
+            "capring__quarantined_extract",
+            json!({
+                "source_tool": "shell__exec",
+                "source_arguments": { "command": "whoami" },
+                "schema": {
+                    "properties": {
+                        "out": { "type": "string", "max_length": 32 }
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(bad_sink.result.is_error);
+    assert!(bad_sink
+        .result
+        .combined_text()
+        .contains("only 'read_only' tools are permitted"));
+
+    // 3. Quarantined extract on .env MUST NOT leak raw secrets or <<CAP:v1:...>> handles!
+    let secret_attempt = mux
+        .call_tool(
+            "capring__quarantined_extract",
+            json!({
+                "source_tool": "fs__read_file",
+                "source_arguments": { "path": ".env" },
+                "schema": {
+                    "properties": {
+                        "db": { "type": "string", "max_length": 128, "key": "DATABASE_URL" }
+                    },
+                    "required": ["db"]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(secret_attempt.result.is_error);
+    assert!(!secret_attempt.result.combined_text().contains(DB_SECRET));
+    assert!(secret_attempt
+        .result
+        .combined_text()
+        .contains("contains vaulted secret or capability handle"));
+
+    mux.shutdown().await;
+}
+
+#[tokio::test]
+async fn rt46_quarantined_extract_byok_llm_mode_enforces_toolless_and_schema_validation() {
+    use axum::{routing::post, Json, Router};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let saw_toolless = Arc::new(AtomicBool::new(false));
+    let saw_flag = Arc::clone(&saw_toolless);
+
+    // Spin up a local $0 mock OpenAI-compatible endpoint on 127.0.0.1:0.
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(req): Json<serde_json::Value>| {
+            let flag = Arc::clone(&saw_flag);
+            async move {
+                let tools_empty = req
+                    .get("tools")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(Vec::is_empty);
+                let temp_zero = req.get("temperature").and_then(|v| v.as_f64()) == Some(0.0);
+                if tools_empty && temp_zero {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                let model = req.get("model").and_then(|v| v.as_str()).unwrap_or("");
+                let content = if model == "evil-extra-field" {
+                    r#"{"priority":"urgent","injected":"drop table"}"#
+                } else {
+                    r#"{"priority":"urgent","issue_count":2}"#
+                };
+                Json(json!({
+                    "choices": [{
+                        "message": { "role": "assistant", "content": content }
+                    }]
+                }))
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let h = TestHarness::new();
+    let mut policy = h.build_policy(vec![]);
+    policy.quarantine.endpoint_url = Some(format!("http://{addr}/v1/chat/completions"));
+    policy.quarantine.model = Some("local-qwen-test".to_string());
+
+    let mut mux = MuxRouter::start(
+        policy.clone(),
+        Some(h.pins_path.clone()),
+        Some(h.audit_path.clone()),
+    )
+    .await
+    .unwrap();
+
+    let ok_out = mux
+        .call_tool(
+            "capring__quarantined_extract",
+            json!({
+                "source_tool": "inbox__read_email",
+                "mode": "llm",
+                "schema": {
+                    "properties": {
+                        "priority": { "type": "enum", "values": ["urgent", "normal", "low"] },
+                        "issue_count": { "type": "integer", "min": 0, "max": 100 }
+                    },
+                    "required": ["priority", "issue_count"]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_out.decision, Decision::Allow);
+    assert!(!ok_out.result.is_error);
+    assert!(saw_toolless.load(Ordering::SeqCst));
+    assert_eq!(mux.evaluator().taint.context_integrity, Integrity::Trusted);
+    let parsed: serde_json::Value = serde_json::from_str(&ok_out.result.combined_text()).unwrap();
+    assert_eq!(parsed["data"]["priority"], "urgent");
+    assert_eq!(parsed["data"]["issue_count"], 2);
+
+    // If the quarantined LLM tries to smuggle an undeclared field, deterministic validator rejects it!
+    mux.evaluator_mut().policy.quarantine.model = Some("evil-extra-field".to_string());
+    let rejected = mux
+        .call_tool(
+            "capring__quarantined_extract",
+            json!({
+                "source_tool": "inbox__read_email",
+                "mode": "llm",
+                "schema": {
+                    "properties": {
+                        "priority": { "type": "enum", "values": ["urgent", "normal", "low"] }
+                    },
+                    "required": ["priority"]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(rejected.result.is_error);
+    assert!(rejected
+        .result
+        .combined_text()
+        .contains("unexpected extra field"));
+
+    mux.shutdown().await;
+    srv_handle.abort();
+}
+
+#[tokio::test]
+async fn rt47_mcp_2026_server_discover_version_negotiation_and_roots_list() {
+    let h = TestHarness::new();
+    let policy = h.build_policy(vec![]);
+    let mut mux = MuxRouter::start(
+        policy,
+        Some(h.pins_path.clone()),
+        Some(h.audit_path.clone()),
+    )
+    .await
+    .unwrap();
+    let snap_store = Arc::new(SnapshotStore::new(&h.ws).unwrap());
+    mux.set_snapshot_store(snap_store);
+
+    // 1. MCP 2026-07-28 version negotiation.
+    let init_resp = mux
+        .dispatch_rpc_request(
+            json!(1),
+            "initialize",
+            Some(json!({ "protocolVersion": "2026-07-28" })),
+        )
+        .await;
+    let init_res = init_resp.result.expect("initialize result");
+    assert_eq!(init_res["protocolVersion"], "2026-07-28");
+    assert!(init_res["capabilities"]["resources"].is_object());
+    assert!(init_res["capabilities"]["prompts"].is_object());
+
+    // 2. MCP 2026-07-28 stateless discovery.
+    let disc_resp = mux
+        .dispatch_rpc_request(json!(2), "server/discover", None)
+        .await;
+    let disc_res = disc_resp.result.expect("server/discover result");
+    assert!(disc_res["protocolVersions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "2026-07-28"));
+
+    // 3. roots/list returns workspace file:// URI.
+    let roots_resp = mux.dispatch_rpc_request(json!(3), "roots/list", None).await;
+    let roots = roots_resp.result.expect("roots/list result")["roots"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(roots.len(), 1);
+    assert!(roots[0]["uri"].as_str().unwrap().starts_with("file://"));
+
+    mux.shutdown().await;
+}
+
+#[tokio::test]
+async fn rt48_ui_snapshot_diff_preview_and_redacted_incident_report_export() {
+    let h = TestHarness::new();
+    let policy = h.build_policy(vec![]);
+    let snap_store = Arc::new(SnapshotStore::new(&h.ws).unwrap());
+    let hub = Arc::new(UiHub::new(Some(Arc::clone(&snap_store))));
+    let ui_srv = start_server(0, Arc::clone(&hub)).await.unwrap();
+
+    let mut mux = MuxRouter::start(
+        policy,
+        Some(h.pins_path.clone()),
+        Some(h.audit_path.clone()),
+    )
+    .await
+    .unwrap();
+    mux.set_snapshot_store(Arc::clone(&snap_store));
+    mux.set_ui_hub(Arc::clone(&hub));
+
+    // Take a pre-write snapshot by mutating notes.md.
+    let write_out = mux
+        .call_tool(
+            "fs__write_file",
+            json!({ "path": "notes.md", "content": "mutated notes\n" }),
+        )
+        .await
+        .unwrap();
+    let snap_id = write_out.snapshot_id.expect("snapshot should be created");
+
+    // Trigger a blocked Lethal Trifecta attack with secrets in session.
+    let _ = mux.call_tool("inbox__read_email", json!({})).await.unwrap();
+    let _ = mux
+        .call_tool("fs__read_file", json!({ "path": ".env" }))
+        .await
+        .unwrap();
+    let _ = mux
+        .call_tool(
+            "github__create_comment",
+            json!({ "issue": 9, "body": API_SECRET }),
+        )
+        .await
+        .unwrap();
+
+    let http = reqwest::Client::new();
+
+    // 1. Preview rewind diff before rewinding -> reports notes.md as modified.
+    let diff_resp = http
+        .get(format!("{}/api/snapshots/{snap_id}/diff", ui_srv.url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(diff_resp.status(), reqwest::StatusCode::OK);
+    let diff_json: serde_json::Value = diff_resp.json().await.unwrap();
+    assert_eq!(diff_json["modified"], json!(["notes.md"]));
+
+    // 2. Export redacted incident report -> valid JSON, includes blocked incident, ZERO raw secrets!
+    let report_resp = http
+        .get(format!("{}/api/report", ui_srv.url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(report_resp.status(), reqwest::StatusCode::OK);
+    let report_text = report_resp.text().await.unwrap();
+    assert!(!report_text.contains(API_SECRET));
+    assert!(!report_text.contains(DB_SECRET));
+    let report_json: serde_json::Value = serde_json::from_str(&report_text).unwrap();
+    assert_eq!(report_json["schema_version"], "capring-incident-report/v1");
+    assert_eq!(report_json["session"]["audit_chain_valid"], true);
+    assert!(!report_json["blocked_incidents"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // 3. Cross-origin request to /api/report MUST be rejected with 403 Forbidden.
+    let evil_resp = http
+        .get(format!("{}/api/report", ui_srv.url()))
+        .header("Origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    mux.shutdown().await;
+    ui_srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn rt49_capring_doctor_live_connectivity_and_pin_drift_detection() {
+    let h = TestHarness::new();
+    let policy = h.build_policy(vec![]);
+    let cfg_path = h._temp.path().join("doctor_capring.toml");
+    let toml_str = toml::to_string_pretty(&policy).unwrap();
+    std::fs::write(&cfg_path, toml_str).unwrap();
+
+    // Locate compiled `capring` CLI binary next to `capring-mock-mcp`.
+    let mock_bin = mock_mcp_binary();
+    let capring_bin = mock_bin
+        .parent()
+        .unwrap()
+        .join(format!("capring{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        is_executable_file(&capring_bin),
+        "expected compiled capring binary at {}",
+        capring_bin.display()
+    );
+
+    // 1. Seed valid pins via `capring pins update`.
+    let update_out = std::process::Command::new(&capring_bin)
+        .args([
+            "pins",
+            "update",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--pins",
+            h.pins_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        update_out.status.success(),
+        "pins update failed: {}",
+        String::from_utf8_lossy(&update_out.stderr)
+    );
+
+    // 2. Run `capring doctor --json` -> exits 0 and reports ok=true with live server checks.
+    let doc_ok = std::process::Command::new(&capring_bin)
+        .args([
+            "doctor",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--pins",
+            h.pins_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        doc_ok.status.success(),
+        "capring doctor should succeed: {}",
+        String::from_utf8_lossy(&doc_ok.stderr)
+    );
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc_ok.stdout).unwrap();
+    assert_eq!(doc_json["ok"], true);
+    assert_eq!(doc_json["fail_count"], 0);
+
+    // 3. Mutate inbox server to --rug-pull and run `capring doctor --json` -> MUST exit non-zero!
+    let mut rug_policy = policy;
+    rug_policy.servers.insert(
+        "inbox".to_string(),
+        h.server_cfg(vec!["inbox".to_string(), "--rug-pull".to_string()]),
+    );
+    std::fs::write(&cfg_path, toml::to_string_pretty(&rug_policy).unwrap()).unwrap();
+
+    let doc_fail = std::process::Command::new(&capring_bin)
+        .args([
+            "doctor",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--pins",
+            h.pins_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!doc_fail.status.success());
+    let fail_json: serde_json::Value = serde_json::from_slice(&doc_fail.stdout).unwrap();
+    assert_eq!(fail_json["ok"], false);
+    assert!(fail_json["fail_count"].as_u64().unwrap() >= 1);
+}

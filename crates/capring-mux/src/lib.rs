@@ -11,8 +11,11 @@ pub use downstream::{DownstreamClient, MuxError};
 pub use http_client::HttpDownstreamClient;
 pub use http_server::{start_http_server, HttpServerHandle};
 pub use protocol::{
-    ContentBlock, JsonRpcError, JsonRpcRequest, JsonRpcResponse, ToolCallResult, ToolDefinition,
-    JSONRPC_VERSION, MCP_PROTOCOL_VERSION,
+    negotiate_protocol_version, ContentBlock, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
+    PromptArgument, PromptDefinition, PromptGetResult, PromptMessage, ResourceContent,
+    ResourceDefinition, ResourceReadResult, ResourceTemplateDefinition, RootDefinition,
+    ToolCallResult, ToolDefinition, JSONRPC_VERSION, MCP_LATEST_PROTOCOL_VERSION,
+    MCP_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS,
 };
-pub use router::{MuxCallOutcome, MuxRouter, MuxRouterError};
+pub use router::{MuxCallOutcome, MuxRouter, MuxRouterError, QUARANTINED_EXTRACT_TOOL};
 pub use server::{serve_io, serve_stdio};

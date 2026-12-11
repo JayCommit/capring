@@ -16,8 +16,9 @@ const DEFAULT_DOWNSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
 use crate::http_client::HttpDownstreamClient;
 
 use crate::protocol::{
-    JsonRpcRequest, JsonRpcResponse, ToolCallResult, ToolDefinition, JSONRPC_VERSION,
-    MCP_PROTOCOL_VERSION,
+    JsonRpcRequest, JsonRpcResponse, PromptDefinition, PromptGetResult, ResourceDefinition,
+    ResourceReadResult, ResourceTemplateDefinition, ToolCallResult, ToolDefinition,
+    JSONRPC_VERSION, MCP_PROTOCOL_VERSION,
 };
 
 #[derive(Debug, Error)]
@@ -78,6 +79,24 @@ struct ToolsListResult {
     tools: Vec<ToolDefinition>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ResourcesListResult {
+    #[serde(default)]
+    resources: Vec<ResourceDefinition>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResourceTemplatesListResult {
+    #[serde(default, rename = "resourceTemplates")]
+    resource_templates: Vec<ResourceTemplateDefinition>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromptsListResult {
+    #[serde(default)]
+    prompts: Vec<PromptDefinition>,
+}
+
 enum Transport {
     Stdio {
         child: Box<Child>,
@@ -91,6 +110,10 @@ enum Transport {
 pub struct DownstreamClient {
     server_name: String,
     tools: Vec<ToolDefinition>,
+    resources: Vec<ResourceDefinition>,
+    resource_templates: Vec<ResourceTemplateDefinition>,
+    prompts: Vec<PromptDefinition>,
+    tools_list_changed: bool,
     transport: Transport,
 }
 
@@ -126,6 +149,10 @@ impl DownstreamClient {
         let mut client = Self {
             server_name: server_name.to_string(),
             tools: Vec::new(),
+            resources: Vec::new(),
+            resource_templates: Vec::new(),
+            prompts: Vec::new(),
+            tools_list_changed: false,
             transport: Transport::Stdio {
                 child: Box::new(child),
                 stdin: Some(stdin),
@@ -145,9 +172,16 @@ impl DownstreamClient {
     pub async fn connect_http(server_name: &str, url: &str) -> Result<Self, MuxError> {
         let http = HttpDownstreamClient::connect(server_name, url).await?;
         let tools = http.tools().to_vec();
+        let resources = http.resources().to_vec();
+        let resource_templates = http.resource_templates().to_vec();
+        let prompts = http.prompts().to_vec();
         Ok(Self {
             server_name: http.server_name().to_string(),
             tools,
+            resources,
+            resource_templates,
+            prompts,
+            tools_list_changed: false,
             transport: Transport::Http(http),
         })
     }
@@ -174,9 +208,13 @@ impl DownstreamClient {
             }
         });
 
-        let _init_result = self
+        let init_result = self
             .send_stdio_request("initialize", Some(init_params))
             .await?;
+        let caps = init_result
+            .get("capabilities")
+            .cloned()
+            .unwrap_or(Value::Null);
 
         self.send_stdio_notification("notifications/initialized", None)
             .await?;
@@ -190,13 +228,47 @@ impl DownstreamClient {
                 server: self.server_name.clone(),
                 source,
             })?;
+        self.tools = parsed.tools;
+
+        if caps.get("resources").is_some() {
+            if let Ok(res_val) = self
+                .send_stdio_request("resources/list", Some(json!({})))
+                .await
+            {
+                if let Ok(parsed_res) = serde_json::from_value::<ResourcesListResult>(res_val) {
+                    self.resources = parsed_res.resources;
+                }
+            }
+            if let Ok(tpl_val) = self
+                .send_stdio_request("resources/templates/list", Some(json!({})))
+                .await
+            {
+                if let Ok(parsed_tpl) =
+                    serde_json::from_value::<ResourceTemplatesListResult>(tpl_val)
+                {
+                    self.resource_templates = parsed_tpl.resource_templates;
+                }
+            }
+        }
+
+        if caps.get("prompts").is_some() {
+            if let Ok(pr_val) = self
+                .send_stdio_request("prompts/list", Some(json!({})))
+                .await
+            {
+                if let Ok(parsed_pr) = serde_json::from_value::<PromptsListResult>(pr_val) {
+                    self.prompts = parsed_pr.prompts;
+                }
+            }
+        }
 
         debug!(
             server = %self.server_name,
-            tool_count = parsed.tools.len(),
+            tool_count = self.tools.len(),
+            resource_count = self.resources.len(),
+            prompt_count = self.prompts.len(),
             "downstream MCP server initialized"
         );
-        self.tools = parsed.tools;
         Ok(())
     }
 
@@ -206,6 +278,44 @@ impl DownstreamClient {
 
     pub fn tools(&self) -> &[ToolDefinition] {
         &self.tools
+    }
+
+    pub fn resources(&self) -> &[ResourceDefinition] {
+        &self.resources
+    }
+
+    pub fn resource_templates(&self) -> &[ResourceTemplateDefinition] {
+        &self.resource_templates
+    }
+
+    pub fn prompts(&self) -> &[PromptDefinition] {
+        &self.prompts
+    }
+
+    /// Returns `true` and clears the flag if this downstream emitted `notifications/tools/list_changed`.
+    pub fn take_tools_list_changed(&mut self) -> bool {
+        std::mem::take(&mut self.tools_list_changed)
+    }
+
+    /// Re-fetches `tools/list` from the downstream server (used after `notifications/tools/list_changed`).
+    pub async fn refresh_tools(&mut self) -> Result<Vec<ToolDefinition>, MuxError> {
+        let tools = match &mut self.transport {
+            Transport::Stdio { .. } => {
+                let tools_result = self
+                    .send_stdio_request("tools/list", Some(json!({})))
+                    .await?;
+                let parsed: ToolsListResult =
+                    serde_json::from_value(tools_result).map_err(|source| MuxError::Json {
+                        server: self.server_name.clone(),
+                        source,
+                    })?;
+                parsed.tools
+            }
+            Transport::Http(client) => client.refresh_tools().await?,
+        };
+        self.tools = tools.clone();
+        self.tools_list_changed = false;
+        Ok(tools)
     }
 
     pub async fn call_tool(
@@ -226,6 +336,43 @@ impl DownstreamClient {
                 })
             }
             Transport::Http(client) => client.call_tool(tool_name, arguments).await,
+        }
+    }
+
+    pub async fn read_resource(&mut self, uri: &str) -> Result<ResourceReadResult, MuxError> {
+        match &mut self.transport {
+            Transport::Stdio { .. } => {
+                let params = json!({ "uri": uri });
+                let result = self
+                    .send_stdio_request("resources/read", Some(params))
+                    .await?;
+                serde_json::from_value(result).map_err(|source| MuxError::Json {
+                    server: self.server_name.clone(),
+                    source,
+                })
+            }
+            Transport::Http(client) => client.read_resource(uri).await,
+        }
+    }
+
+    pub async fn get_prompt(
+        &mut self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<PromptGetResult, MuxError> {
+        match &mut self.transport {
+            Transport::Stdio { .. } => {
+                let params = json!({
+                    "name": name,
+                    "arguments": arguments
+                });
+                let result = self.send_stdio_request("prompts/get", Some(params)).await?;
+                serde_json::from_value(result).map_err(|source| MuxError::Json {
+                    server: self.server_name.clone(),
+                    source,
+                })
+            }
+            Transport::Http(client) => client.get_prompt(name, arguments).await,
         }
     }
 
@@ -370,8 +517,9 @@ impl DownstreamClient {
             }
         };
 
+        let mut saw_tools_list_changed = false;
         let mut raw_buf = Vec::new();
-        loop {
+        let response = loop {
             raw_buf.clear();
             let hit_eof = read_bounded_line_bytes(
                 stdout,
@@ -404,12 +552,16 @@ impl DownstreamClient {
                 source,
             })?;
 
-            // Ignore server-initiated notifications while awaiting a response.
-            if raw.get("id").is_none() && raw.get("method").is_some() {
+            // Track server-initiated notifications while awaiting a response.
+            if raw.get("id").is_none_or(Value::is_null) && raw.get("method").is_some() {
+                let notif_method = raw.get("method").and_then(Value::as_str).unwrap_or("");
+                if notif_method == "notifications/tools/list_changed" {
+                    saw_tools_list_changed = true;
+                }
                 debug!(
                     server = %server_name,
-                    method = ?raw.get("method"),
-                    "ignoring downstream notification"
+                    method = %notif_method,
+                    "observed downstream notification"
                 );
                 continue;
             }
@@ -430,8 +582,13 @@ impl DownstreamClient {
                 });
             }
 
-            return Ok(resp);
+            break resp;
+        };
+
+        if saw_tools_list_changed {
+            self.tools_list_changed = true;
         }
+        Ok(response)
     }
 }
 
@@ -524,7 +681,8 @@ mod tests {
             .await
             .expect("http client should initialize");
         assert_eq!(client.server_name(), "upstream");
-        assert!(client.tools().is_empty());
+        assert_eq!(client.tools().len(), 1);
+        assert_eq!(client.tools()[0].name, "capring__quarantined_extract");
 
         // Calling a nonexistent tool should surface JSON-RPC -32602 error.
         let err = client
@@ -542,7 +700,8 @@ mod tests {
         let mut sse_client = HttpDownstreamClient::connect("upstream-sse", &sse_url)
             .await
             .expect("sse client should initialize");
-        assert!(sse_client.tools().is_empty());
+        assert_eq!(sse_client.tools().len(), 1);
+        assert_eq!(sse_client.tools()[0].name, "capring__quarantined_extract");
         sse_client.shutdown().await;
 
         handle.shutdown().await;

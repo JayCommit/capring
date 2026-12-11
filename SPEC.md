@@ -36,43 +36,45 @@ capring/
 │   │   ├── src/
 │   │   │   ├── lib.rs
 │   │   │   ├── lattice.rs      # Confidentiality (Bell-LaPadula) & Integrity (Biba) lattice
-│   │   │   ├── policy.rs       # TOML policy loader, tool classifier, glob matchers, TaskLease
+│   │   │   ├── policy.rs       # TOML policy loader, cached glob matchers, validator, TaskLease
+│   │   │   ├── quarantine.rs   # Strict schema-driven Dual-LLM / deterministic extraction engine
 │   │   │   ├── vault.rs        # Zeroized Opaque Capability Handle Vault (<<CAP:v1:...>>)
-│   │   │   ├── engine.rs       # PolicyEvaluator: cross-server taint + W^X + Trifecta + handle checks
+│   │   │   ├── engine.rs       # PolicyEvaluator: cross-server taint + resources/prompts + W^X + Trifecta
 │   │   │   ├── pin.rs          # BLAKE3 canonical tool-schema pinning (rug-pull defense)
 │   │   │   └── audit.rs        # Tamper-evident BLAKE3 hash-chained causal provenance ledger
 │   │   └── benches/
-│   │       └── eval_bench.rs   # Criterion p99 latency benchmark (<1ms gate)
+│   │       └── eval_bench.rs   # Criterion latency benchmark (25 µs – 148 µs in v0.0.2)
 │   ├── capring-snapshot/       # Pure-Rust cross-platform transactional workspace rollback
 │   │   └── src/
 │   │       ├── lib.rs          # Content-addressed BLAKE3 snapshot store (.capring/snapshots/)
-│   │       └── store.rs        # Pre-mutation checkpoint, diff summary, deterministic rewind/fork
+│   │       └── store.rs        # Pre-mutation checkpoint, read-only rewind diff preview, deterministic rewind
 │   ├── capring-mux/            # Async Tokio MCP JSON-RPC 2.0 Multiplexer
 │   │   └── src/
 │   │       ├── lib.rs
-│   │       ├── protocol.rs     # JSON-RPC 2.0 & MCP types (initialize, tools/list, tools/call)
-│   │       ├── downstream.rs   # Child stdio process manager + unified transport client
+│   │       ├── protocol.rs     # JSON-RPC 2.0 & MCP 2024-11-05..2026-07-28 (tools, resources, prompts, roots)
+│   │       ├── downstream.rs   # Child stdio process manager + list_changed tracking + unified client
 │   │       ├── http_client.rs  # Downstream Streamable HTTP/SSE MCP client
 │   │       ├── http_server.rs  # Upstream Streamable HTTP/SSE MCP server (127.0.0.1)
-│   │       ├── router.rs       # Tool namespacing (<server>__<tool>), kernel hooks, RPC dispatch
+│   │       ├── router.rs       # Full MCP surface routing, quarantined_extract meta-tool, kernel hooks
 │   │       └── server.rs       # Upstream stdio MCP server
 │   ├── capring-ui/             # Embedded localhost Live Causal Taint Graph & Step-Up Approval UI
 │   │   ├── src/
-│   │   │   └── lib.rs          # Axum HTTP + WebSocket server streaming Provenance DAG & rewind API
+│   │   │   └── lib.rs          # Axum HTTP + WebSocket server, diff preview & redacted incident report API
 │   │   └── assets/
 │   │       └── index.html      # Zero-build single-file HTML/CSS/JS live SVG taint graph (include_str!)
 │   ├── capring-mock-mcp/       # Compiled Rust mock MCP servers for real IPC tests & offline demo
 │   │   └── src/
-│   │       ├── lib.rs          # Mock MCP JSON-RPC 2.0 server library
+│   │       ├── lib.rs          # Mock MCP JSON-RPC 2.0 server library (tools, resources, prompts, list_changed)
 │   │       └── main.rs         # Subcommands: inbox | fs | github | shell | postgres
 │   └── capring-cli/            # Single static user-facing binary `capring`
 │       └── src/
-│           ├── main.rs         # clap CLI: proxy | demo | init | replay | audit-verify | pins
-│           ├── demo.rs         # Self-contained $0 "Lethal Trifecta" side-by-side attack demo
+│           ├── main.rs         # clap CLI: proxy | demo | init | doctor | replay | audit-verify | pins
+│           ├── demo.rs         # Self-contained $0 Lethal Trifecta & quarantined_extract demo
+│           ├── doctor.rs       # Policy lint, live connectivity, BLAKE3 pin & client config diagnostics
 │           ├── init.rs         # Auto-wrap existing MCP client JSON configs cleanly
 │           └── replay.rs       # BLAKE3-verified session replay & snapshot rewind
 └── tests/
-    └── redteam_integration.rs  # 40 real multi-process adversarial end-to-end tests
+    └── redteam_integration.rs  # 49 real multi-process adversarial end-to-end tests
 ```
 
 ---

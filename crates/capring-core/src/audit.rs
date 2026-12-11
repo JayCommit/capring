@@ -27,6 +27,13 @@ pub enum AuditEventType {
     SnapshotCreated,
     WorkspaceRewound,
     StepUpResolved,
+    ResourceReadAllowed,
+    ResourceReadBlocked,
+    ResourceIngested,
+    PromptFetched,
+    PromptBlocked,
+    QuarantinedExtract,
+    ToolsListChanged,
 }
 
 /// Single immutable record in the BLAKE3 hash-chained audit ledger.

@@ -15,7 +15,7 @@ use axum::{Json, Router};
 use capring_core::{
     AuditEvent, AuditEventType, AuditLedger, Confidentiality, Integrity, PolicyEvaluator, TaskLease,
 };
-use capring_snapshot::{RewindReport, SnapshotError, SnapshotStore, SnapshotSummary};
+use capring_snapshot::{RewindReport, SnapshotDiff, SnapshotError, SnapshotStore, SnapshotSummary};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
@@ -214,7 +214,14 @@ impl UiHub {
         let audit_chain_valid = AuditLedger::verify_chain(events).is_ok();
         let blocked_count = events
             .iter()
-            .filter(|ev| ev.event_type == AuditEventType::ToolBlocked)
+            .filter(|ev| {
+                matches!(
+                    ev.event_type,
+                    AuditEventType::ToolBlocked
+                        | AuditEventType::ResourceReadBlocked
+                        | AuditEventType::PromptBlocked
+                )
+            })
             .count();
 
         let (nodes, edges) = build_causal_graph(evaluator, events);
@@ -365,6 +372,63 @@ impl UiHub {
         Ok(report)
     }
 
+    /// Computes a read-only workspace diff preview for `snapshot_id` before rewinding.
+    pub fn preview_rewind_diff(&self, snapshot_id: &str) -> Result<SnapshotDiff, UiError> {
+        let store = {
+            self.snapshot_store
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+        .ok_or(UiError::SnapshotStoreUnavailable)?;
+        Ok(store.preview_rewind_diff(snapshot_id)?)
+    }
+
+    /// Builds a secret-free redacted incident report JSON document for export.
+    #[must_use]
+    pub fn build_incident_report(&self) -> Value {
+        let state = self.state_snapshot();
+        let blocked_events: Vec<&UiAuditItem> = state
+            .recent_events
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    ev.event_type.as_str(),
+                    "tool_blocked" | "resource_read_blocked" | "prompt_blocked"
+                ) || ev.decision.as_deref() == Some("deny")
+            })
+            .collect();
+        let quarantined_events: Vec<&UiAuditItem> = state
+            .recent_events
+            .iter()
+            .filter(|ev| ev.event_type == "quarantined_extract")
+            .collect();
+
+        json!({
+            "schema_version": "capring-incident-report/v1",
+            "capring_version": env!("CARGO_PKG_VERSION"),
+            "generated_at": chrono::Utc::now().to_rfc3339(),
+            "session": {
+                "confidentiality": state.confidentiality,
+                "integrity": state.integrity,
+                "active_lease": state.active_lease,
+                "vaulted_handle_count": state.vaulted_handle_count,
+                "audit_chain_valid": state.audit_chain_valid,
+                "audit_event_count": state.audit_event_count,
+                "blocked_count": state.blocked_count,
+                "last_rewind": state.last_rewind,
+            },
+            "blocked_incidents": blocked_events,
+            "quarantined_extractions": quarantined_events,
+            "causal_graph": {
+                "nodes": state.nodes,
+                "edges": state.edges,
+            },
+            "snapshots": state.snapshots,
+            "recent_events": state.recent_events,
+        })
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<String> {
         self.tx.subscribe()
     }
@@ -410,6 +474,11 @@ pub fn build_router(hub: Arc<UiHub>) -> Router {
     Router::new()
         .route("/", get(index_handler))
         .route("/api/state", get(state_handler))
+        .route("/api/report", get(report_handler))
+        .route(
+            "/api/snapshots/{snapshot_id}/diff",
+            get(snapshot_diff_handler),
+        )
         .route("/ws", get(ws_handler))
         .route("/api/step-up/{id}/approve", post(approve_step_up_handler))
         .route("/api/step-up/{id}/deny", post(deny_step_up_handler))
@@ -657,6 +726,68 @@ async fn rewind_handler(
     }
 }
 
+async fn report_handler(headers: HeaderMap, State(hub): State<Arc<UiHub>>) -> Response {
+    if !is_allowed_localhost_origin(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "cross-origin report export denied" })),
+        )
+            .into_response();
+    }
+    let report = hub.build_incident_report();
+    (
+        [(
+            header::CONTENT_DISPOSITION,
+            "attachment; filename=\"capring-incident-report.json\"",
+        )],
+        Json(report),
+    )
+        .into_response()
+}
+
+async fn snapshot_diff_handler(
+    headers: HeaderMap,
+    Path(snapshot_id): Path<String>,
+    State(hub): State<Arc<UiHub>>,
+) -> (StatusCode, Json<Value>) {
+    if !is_allowed_localhost_origin(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "cross-origin snapshot diff preview denied" })),
+        );
+    }
+    let hub_clone = Arc::clone(&hub);
+    let id_clone = snapshot_id.clone();
+    let result =
+        tokio::task::spawn_blocking(move || hub_clone.preview_rewind_diff(&id_clone)).await;
+
+    match result {
+        Ok(Ok(diff)) => match serde_json::to_value(diff) {
+            Ok(val) => (StatusCode::OK, Json(val)),
+            Err(err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            ),
+        },
+        Ok(Err(UiError::SnapshotStoreUnavailable)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "snapshot store is not configured" })),
+        ),
+        Ok(Err(UiError::Snapshot(SnapshotError::SnapshotNotFound(msg)))) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("snapshot '{msg}' not found") })),
+        ),
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        ),
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": join_err.to_string() })),
+        ),
+    }
+}
+
 fn status_for_label(conf: Confidentiality, integ: Integrity) -> &'static str {
     if integ == Integrity::Untrusted {
         "untrusted"
@@ -681,6 +812,13 @@ fn event_type_str(event_type: AuditEventType) -> &'static str {
         AuditEventType::SnapshotCreated => "snapshot_created",
         AuditEventType::WorkspaceRewound => "workspace_rewound",
         AuditEventType::StepUpResolved => "step_up_resolved",
+        AuditEventType::ResourceReadAllowed => "resource_read_allowed",
+        AuditEventType::ResourceReadBlocked => "resource_read_blocked",
+        AuditEventType::ResourceIngested => "resource_ingested",
+        AuditEventType::PromptFetched => "prompt_fetched",
+        AuditEventType::PromptBlocked => "prompt_blocked",
+        AuditEventType::QuarantinedExtract => "quarantined_extract",
+        AuditEventType::ToolsListChanged => "tools_list_changed",
     }
 }
 
@@ -718,10 +856,13 @@ fn build_causal_graph(
         .to_string(),
     });
 
-    // Aggregate per-source confidentiality/integrity from ResponseIngested audit events.
+    // Aggregate per-source confidentiality/integrity from ResponseIngested & ResourceIngested audit events.
     let mut source_labels: BTreeMap<String, (Confidentiality, Integrity)> = BTreeMap::new();
     for ev in events {
-        if ev.event_type == AuditEventType::ResponseIngested {
+        if matches!(
+            ev.event_type,
+            AuditEventType::ResponseIngested | AuditEventType::ResourceIngested
+        ) {
             let resp_conf = ev
                 .details
                 .get("response_confidentiality")
@@ -774,6 +915,12 @@ fn build_causal_graph(
                     | AuditEventType::ToolBlocked
                     | AuditEventType::ToolStepUpPending
                     | AuditEventType::UnicodeObfuscationDetected
+                    | AuditEventType::ResourceReadAllowed
+                    | AuditEventType::ResourceReadBlocked
+                    | AuditEventType::PromptFetched
+                    | AuditEventType::PromptBlocked
+                    | AuditEventType::QuarantinedExtract
+                    | AuditEventType::ToolsListChanged
             )
         })
         .rev()
@@ -786,7 +933,9 @@ fn build_causal_graph(
     for ev in action_events {
         let node_id = format!("evt:{}", ev.seq);
         let (kind, status, edge_label, blocked) = match ev.event_type {
-            AuditEventType::ToolBlocked => (
+            AuditEventType::ToolBlocked
+            | AuditEventType::ResourceReadBlocked
+            | AuditEventType::PromptBlocked => (
                 "blocked".to_string(),
                 "blocked".to_string(),
                 ev.reason
@@ -797,10 +946,24 @@ fn build_causal_graph(
                     .collect::<String>(),
                 true,
             ),
-            AuditEventType::ToolAllowed => (
+            AuditEventType::ToolAllowed
+            | AuditEventType::ResourceReadAllowed
+            | AuditEventType::PromptFetched => (
                 "tool".to_string(),
                 status_for_label(ev.confidentiality, ev.integrity).to_string(),
                 "allow".to_string(),
+                false,
+            ),
+            AuditEventType::QuarantinedExtract => (
+                "tool".to_string(),
+                "trusted".to_string(),
+                "quarantined_extract".to_string(),
+                false,
+            ),
+            AuditEventType::ToolsListChanged => (
+                "tool".to_string(),
+                "internal".to_string(),
+                "list_changed".to_string(),
                 false,
             ),
             AuditEventType::ToolStepUpPending => (

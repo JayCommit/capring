@@ -9,8 +9,8 @@ use crate::audit::{AuditEventType, AuditLedger};
 use crate::lattice::{Confidentiality, Integrity, LeaseError, SessionTaint, SinkClass, TaintLabel};
 use crate::pin::{PinError, PinStore, ToolSchema};
 use crate::policy::{
-    extract_path_args, glob_matches, glob_matches_case_insensitive, normalize_path, NormalizedPath,
-    PinMode, PolicyConfig, RuleEffect, TaskLease,
+    extract_path_args, extract_uri_path, glob_matches, glob_matches_case_insensitive,
+    normalize_path, NormalizedPath, PinMode, PolicyConfig, RuleEffect, TaskLease,
 };
 use crate::vault::{CapVault, HandleViolation, ZERO_WIDTH_CHARS};
 
@@ -643,6 +643,312 @@ impl PolicyEvaluator {
             confidentiality: eff_conf,
             integrity: resolved.integrity,
         }
+    }
+
+    /// Evaluates an upstream MCP `resources/read` request against path-traversal,
+    /// active `TaskLease`, and explicit `[[rules]]` checks.
+    pub fn evaluate_resource_read(&mut self, server: &str, uri: &str) -> Decision {
+        let synthetic_tool = format!("{server}__resources_read");
+        let args = serde_json::json!({ "uri": uri });
+
+        let norm_path = extract_uri_path(uri).map(|p| normalize_path(&p));
+        if let Some(norm) = &norm_path {
+            if norm.escapes_root {
+                let reason = DenyReason::SensitivePathBlocked {
+                    tool: synthetic_tool.clone(),
+                    path: self.vault.scrub_raw_secrets(&norm.canonical),
+                };
+                return self.deny_with_event(
+                    AuditEventType::ResourceReadBlocked,
+                    &synthetic_tool,
+                    &args,
+                    reason,
+                );
+            }
+        }
+
+        if let Some(lease) = &self.taint.active_lease {
+            if !lease.matches_tool(&synthetic_tool)
+                && !lease.matches_tool(&format!("{server}__read_file"))
+            {
+                let reason = DenyReason::TaskLeaseViolation {
+                    tool: synthetic_tool.clone(),
+                    detail: format!(
+                        "resource read '{uri}' on server '{server}' not permitted by lease '{}'",
+                        lease.id
+                    ),
+                };
+                return self.deny_with_event(
+                    AuditEventType::ResourceReadBlocked,
+                    &synthetic_tool,
+                    &args,
+                    reason,
+                );
+            }
+        }
+
+        let norm_slice: Vec<NormalizedPath> = norm_path.into_iter().collect();
+        if let Some(decision) =
+            self.evaluate_explicit_rules(&synthetic_tool, &norm_slice, &args, None)
+        {
+            return decision;
+        }
+
+        let safe_uri = self.vault.scrub_raw_secrets(uri);
+        self.record_audit(
+            AuditEventType::ResourceReadAllowed,
+            &synthetic_tool,
+            Some("allow".to_string()),
+            None,
+            Vec::new(),
+            serde_json::json!({ "uri": safe_uri }),
+        );
+        Decision::Allow
+    }
+
+    /// Sanitizes and vaults an MCP `resources/read` payload, updating session taint
+    /// (both Confidentiality and Integrity) and recording `ResourceIngested`.
+    pub fn process_resource_response(
+        &mut self,
+        server: &str,
+        uri: &str,
+        content_text: &str,
+    ) -> ProcessedResponse {
+        let synthetic_tool = format!("{server}__resources_read");
+        let source_id = format!("{server}__resource:{uri}");
+        let zero_width_detected = content_text.chars().any(|c| ZERO_WIDTH_CHARS.contains(&c));
+
+        let cleaned: String = if zero_width_detected && self.policy.policy.strip_zero_width {
+            content_text
+                .chars()
+                .filter(|c| !ZERO_WIDTH_CHARS.contains(c))
+                .collect()
+        } else {
+            content_text.to_string()
+        };
+
+        if zero_width_detected {
+            self.record_audit(
+                AuditEventType::UnicodeObfuscationDetected,
+                &synthetic_tool,
+                None,
+                Some("zero-width unicode characters detected in resource response".to_string()),
+                Vec::new(),
+                serde_json::json!({
+                    "uri": self.vault.scrub_raw_secrets(uri),
+                    "stripped": self.policy.policy.strip_zero_width,
+                }),
+            );
+        }
+
+        let resolved = self.policy.classify_tool(&synthetic_tool);
+        let is_sensitive_uri = extract_uri_path(uri)
+            .map(|p| normalize_path(&p))
+            .is_some_and(|norm| self.policy.is_sensitive_path(&norm));
+
+        let mut eff_conf = if is_sensitive_uri {
+            Confidentiality::Secret
+        } else {
+            resolved.confidentiality
+        };
+
+        let vault_res = self.vault.vault_response_text(
+            &cleaned,
+            &synthetic_tool,
+            eff_conf,
+            &resolved.allowed_sinks,
+        );
+        if vault_res.detected_secret {
+            eff_conf = eff_conf.join(Confidentiality::Secret);
+        }
+
+        self.taint.ingest(
+            source_id,
+            TaintLabel {
+                confidentiality: eff_conf,
+                integrity: resolved.integrity,
+            },
+        );
+
+        self.record_audit(
+            AuditEventType::ResourceIngested,
+            &synthetic_tool,
+            None,
+            None,
+            vault_res.handles_minted.clone(),
+            serde_json::json!({
+                "uri": self.vault.scrub_raw_secrets(uri),
+                "zero_width_detected": zero_width_detected,
+                "response_confidentiality": eff_conf,
+                "response_integrity": resolved.integrity,
+            }),
+        );
+
+        ProcessedResponse {
+            sanitized_text: vault_res.sanitized_text,
+            zero_width_detected,
+            handles_minted: vault_res.handles_minted,
+            confidentiality: eff_conf,
+            integrity: resolved.integrity,
+        }
+    }
+
+    /// Evaluates an upstream MCP `prompts/get` request (handle validation + explicit rules).
+    pub fn evaluate_prompt_get(
+        &mut self,
+        namespaced_prompt: &str,
+        args: &serde_json::Value,
+    ) -> Decision {
+        let resolved = self.policy.classify_tool(namespaced_prompt);
+
+        if let Err(violation) =
+            self.vault
+                .validate_handles(args, namespaced_prompt, resolved.sink_class)
+        {
+            let reason = match violation {
+                HandleViolation::InvalidCapabilityHandle(handle) => {
+                    DenyReason::InvalidCapabilityHandle { handle }
+                }
+                HandleViolation::HandleSinkViolation {
+                    handle,
+                    target_tool,
+                } => DenyReason::HandleSinkViolation {
+                    handle,
+                    target_tool,
+                },
+                HandleViolation::HandleExfiltrationBlocked {
+                    handle,
+                    target_tool,
+                } => DenyReason::HandleExfiltrationBlocked {
+                    handle,
+                    target_tool,
+                },
+            };
+            return self.deny_with_event(
+                AuditEventType::PromptBlocked,
+                namespaced_prompt,
+                args,
+                reason,
+            );
+        }
+
+        let raw_paths = extract_path_args(args);
+        let norm_paths: Vec<NormalizedPath> = raw_paths.iter().map(|p| normalize_path(p)).collect();
+        for norm in &norm_paths {
+            if norm.escapes_root {
+                return self.deny_with_event(
+                    AuditEventType::PromptBlocked,
+                    namespaced_prompt,
+                    args,
+                    DenyReason::SensitivePathBlocked {
+                        tool: namespaced_prompt.to_string(),
+                        path: self.vault.scrub_raw_secrets(&norm.canonical),
+                    },
+                );
+            }
+        }
+
+        if let Some(decision) =
+            self.evaluate_explicit_rules(namespaced_prompt, &norm_paths, args, None)
+        {
+            return decision;
+        }
+
+        let safe_args = self.redact_args_for_audit(args);
+        self.record_audit(
+            AuditEventType::PromptFetched,
+            namespaced_prompt,
+            Some("allow".to_string()),
+            None,
+            Vec::new(),
+            serde_json::json!({ "args": safe_args }),
+        );
+        Decision::Allow
+    }
+
+    /// Sanitizes and vaults an MCP `prompts/get` message payload, updating session taint
+    /// so untrusted server prompts cannot smuggle instructions or secrets past the kernel.
+    pub fn process_prompt_response(
+        &mut self,
+        namespaced_prompt: &str,
+        prompt_text: &str,
+    ) -> ProcessedResponse {
+        self.process_response(namespaced_prompt, &serde_json::json!({}), prompt_text)
+    }
+
+    /// Records a quarantined extraction (`capring__quarantined_extract`) in the audit ledger.
+    ///
+    /// Preserves `context_integrity` (does NOT drop `Trusted` -> `Untrusted`) because only
+    /// strictly schema-validated, bounded values cross back to the main LLM. If secrets were
+    /// encountered inside the quarantined payload, `context_confidentiality` still joins `Secret`.
+    pub fn record_quarantined_extract(
+        &mut self,
+        source_id: &str,
+        mode: &str,
+        extracted_fields: &[String],
+        secret_detected: bool,
+    ) {
+        if secret_detected {
+            self.taint.context_confidentiality = self
+                .taint
+                .context_confidentiality
+                .join(Confidentiality::Secret);
+        }
+        self.record_audit(
+            AuditEventType::QuarantinedExtract,
+            "capring__quarantined_extract",
+            Some("allow".to_string()),
+            None,
+            Vec::new(),
+            serde_json::json!({
+                "source": self.vault.scrub_raw_secrets(source_id),
+                "mode": mode,
+                "extracted_fields": extracted_fields,
+                "secret_detected": secret_detected,
+                "integrity_preserved": self.taint.context_integrity,
+            }),
+        );
+    }
+
+    /// Records that a downstream MCP server emitted `notifications/tools/list_changed`,
+    /// triggering mandatory BLAKE3 schema re-verification.
+    pub fn record_tools_list_changed(&mut self, server: &str) {
+        self.record_audit(
+            AuditEventType::ToolsListChanged,
+            format!("{server}__tools_list_changed"),
+            None,
+            Some(
+                "downstream emitted notifications/tools/list_changed; re-verifying BLAKE3 pins"
+                    .to_string(),
+            ),
+            Vec::new(),
+            serde_json::json!({ "server": server }),
+        );
+    }
+
+    fn deny_with_event(
+        &mut self,
+        event_type: AuditEventType,
+        target: &str,
+        args: &serde_json::Value,
+        reason: DenyReason,
+    ) -> Decision {
+        let safe_args = self.redact_args_for_audit(args);
+        let safe_reason_str = self.vault.scrub_raw_secrets(&reason.to_string());
+        let safe_reason_val =
+            self.redact_args_for_audit(&serde_json::to_value(&reason).unwrap_or_default());
+        self.record_audit(
+            event_type,
+            target,
+            Some("deny".to_string()),
+            Some(safe_reason_str),
+            Vec::new(),
+            serde_json::json!({
+                "reason": safe_reason_val,
+                "args": safe_args,
+            }),
+        );
+        Decision::Deny(reason)
     }
 
     /// Replaces any vaulted raw secret bytes in `text` with `[REDACTED]`.

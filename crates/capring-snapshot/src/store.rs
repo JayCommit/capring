@@ -221,6 +221,44 @@ impl SnapshotStore {
         })
     }
 
+    /// Computes a read-only preview of what [`SnapshotStore::rewind`] to `snapshot_id`
+    /// would change relative to the current workspace state on disk.
+    ///
+    /// - `added`: newly created workspace files that rewind will delete.
+    /// - `modified`: existing workspace files whose contents differ and will be restored.
+    /// - `deleted`: files missing from the workspace that rewind will recreate.
+    pub fn preview_rewind_diff(&self, snapshot_id: &str) -> Result<SnapshotDiff, SnapshotError> {
+        let manifest = self.load_manifest(snapshot_id)?;
+        let (current_files, _) = self.walk_workspace()?;
+
+        let mut added = Vec::new();
+        let mut modified = Vec::new();
+        let mut deleted = Vec::new();
+
+        for rel_path in current_files.keys() {
+            if !manifest.files.contains_key(rel_path) {
+                added.push(rel_path.clone());
+            }
+        }
+
+        for (rel_path, expected_hash) in &manifest.files {
+            match current_files.get(rel_path) {
+                None => deleted.push(rel_path.clone()),
+                Some(abs_path) => {
+                    if hash_file(abs_path)? != *expected_hash {
+                        modified.push(rel_path.clone());
+                    }
+                }
+            }
+        }
+
+        Ok(SnapshotDiff {
+            added,
+            modified,
+            deleted,
+        })
+    }
+
     /// Deterministically rewinds the workspace to the exact file tree captured in `snapshot_id`.
     pub fn rewind(&self, snapshot_id: &str) -> Result<RewindReport, SnapshotError> {
         let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -696,5 +734,31 @@ mod tests {
             h.join().expect("thread should not panic");
         }
         assert_eq!(fs::read(root.join("shared.txt")).unwrap(), b"initial");
+    }
+
+    #[test]
+    fn preview_rewind_diff_reports_changes_without_mutating_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("keep.txt"), b"same").unwrap();
+        fs::write(root.join("mod.txt"), b"original").unwrap();
+        fs::write(root.join("gone.txt"), b"original gone").unwrap();
+
+        let store = SnapshotStore::new(root).unwrap();
+        let snap = store.checkpoint(1, "fs__write_file").unwrap();
+
+        fs::write(root.join("mod.txt"), b"changed").unwrap();
+        fs::remove_file(root.join("gone.txt")).unwrap();
+        fs::write(root.join("new.txt"), b"created").unwrap();
+
+        let preview = store.preview_rewind_diff(&snap.id).unwrap();
+        assert_eq!(preview.added, vec!["new.txt".to_string()]);
+        assert_eq!(preview.modified, vec!["mod.txt".to_string()]);
+        assert_eq!(preview.deleted, vec!["gone.txt".to_string()]);
+
+        // Must be strictly read-only: workspace still has mutated state until rewind() is called.
+        assert_eq!(fs::read(root.join("mod.txt")).unwrap(), b"changed");
+        assert!(!root.join("gone.txt").exists());
+        assert!(root.join("new.txt").exists());
     }
 }

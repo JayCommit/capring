@@ -1,9 +1,10 @@
 //! TOML policy configuration, tool classification, path normalization, glob matching, and task leases.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::{OnceLock, RwLock};
 
-use globset::{Glob, GlobBuilder};
+use globset::{Glob, GlobBuilder, GlobMatcher};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -154,11 +155,80 @@ pub struct PolicyRule {
     pub path_globs: Vec<String>,
 }
 
+fn default_quarantine_max_string_len() -> usize {
+    256
+}
+
+fn default_quarantine_max_fields() -> usize {
+    32
+}
+
+fn default_quarantine_timeout_secs() -> u64 {
+    30
+}
+
+/// Configuration for the built-in `capring__quarantined_extract` Dual-LLM / deterministic meta-tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Maximum allowed length for any extracted string field (hard-capped at 1024).
+    #[serde(default = "default_quarantine_max_string_len")]
+    pub max_string_len: usize,
+    /// Maximum number of fields allowed in a single extraction schema.
+    #[serde(default = "default_quarantine_max_fields")]
+    pub max_fields: usize,
+    /// Optional OpenAI-compatible or local Ollama chat completions endpoint URL for `mode = "llm"`.
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+    /// Optional model identifier for `mode = "llm"` (e.g., `qwen2.5:3b`, `gpt-4o-mini`).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional environment variable name holding the bearer API key (never hardcoded in TOML).
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    /// HTTP timeout in seconds for optional quarantined LLM sub-calls.
+    #[serde(default = "default_quarantine_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+impl Default for QuarantineConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_string_len: default_quarantine_max_string_len(),
+            max_fields: default_quarantine_max_fields(),
+            endpoint_url: None,
+            model: None,
+            api_key_env: None,
+            timeout_secs: default_quarantine_timeout_secs(),
+        }
+    }
+}
+
+/// Severity level for static policy diagnostics returned by [`PolicyConfig::validate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticSeverity {
+    Error,
+    Warning,
+}
+
+/// Actionable static diagnostic found while validating a [`PolicyConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyDiagnostic {
+    pub severity: DiagnosticSeverity,
+    pub code: String,
+    pub message: String,
+}
+
 /// Root policy configuration loaded from `capring.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct PolicyConfig {
     #[serde(default)]
     pub policy: GlobalPolicy,
+    #[serde(default)]
+    pub quarantine: QuarantineConfig,
     #[serde(default)]
     pub servers: BTreeMap<String, ServerConfig>,
     #[serde(default)]
@@ -177,6 +247,186 @@ impl PolicyConfig {
     pub fn from_file(path: &Path) -> Result<Self, PolicyError> {
         let contents = std::fs::read_to_string(path)?;
         Self::from_toml_str(&contents)
+    }
+
+    /// Runs static syntax and security-posture validation over the policy configuration.
+    #[must_use]
+    pub fn validate(&self) -> Vec<PolicyDiagnostic> {
+        let mut diagnostics = Vec::new();
+
+        for glob in &self.policy.sensitive_path_globs {
+            if GlobBuilder::new(glob)
+                .case_insensitive(true)
+                .build()
+                .is_err()
+            {
+                diagnostics.push(PolicyDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: "invalid_sensitive_glob".to_string(),
+                    message: format!("invalid glob in policy.sensitive_path_globs: '{glob}'"),
+                });
+            }
+        }
+
+        if self.policy.default_integrity == Integrity::Trusted {
+            diagnostics.push(PolicyDiagnostic {
+                severity: DiagnosticSeverity::Warning,
+                code: "permissive_default_integrity".to_string(),
+                message: "policy.default_integrity is 'trusted'; unknown servers/tools default to trusted instead of fail-closed 'untrusted'".to_string(),
+            });
+        }
+
+        if self.quarantine.max_string_len == 0 || self.quarantine.max_string_len > 1024 {
+            diagnostics.push(PolicyDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: "invalid_quarantine_max_string_len".to_string(),
+                message: format!(
+                    "quarantine.max_string_len ({}) must be between 1 and 1024",
+                    self.quarantine.max_string_len
+                ),
+            });
+        }
+
+        if self.quarantine.max_fields == 0 || self.quarantine.max_fields > 128 {
+            diagnostics.push(PolicyDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                code: "invalid_quarantine_max_fields".to_string(),
+                message: format!(
+                    "quarantine.max_fields ({}) must be between 1 and 128",
+                    self.quarantine.max_fields
+                ),
+            });
+        }
+
+        if let Some(url) = &self.quarantine.endpoint_url {
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                diagnostics.push(PolicyDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: "invalid_quarantine_endpoint".to_string(),
+                    message: format!(
+                        "quarantine.endpoint_url '{url}' must start with http:// or https://"
+                    ),
+                });
+            }
+            if self
+                .quarantine
+                .model
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            {
+                diagnostics.push(PolicyDiagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    code: "missing_quarantine_model".to_string(),
+                    message:
+                        "quarantine.endpoint_url is set without quarantine.model; LLM mode calls will fail"
+                            .to_string(),
+                });
+            }
+        }
+
+        for (name, srv) in &self.servers {
+            let has_cmd = !srv.command.trim().is_empty();
+            let has_url = srv
+                .url
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|u| !u.is_empty());
+            if !has_cmd && !has_url {
+                diagnostics.push(PolicyDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: "server_missing_transport".to_string(),
+                    message: format!(
+                        "server '{name}' has neither a non-empty 'command' nor a 'url'"
+                    ),
+                });
+            }
+            if let Some(url) = &srv.url {
+                if !url.trim().is_empty()
+                    && !url.starts_with("http://")
+                    && !url.starts_with("https://")
+                {
+                    diagnostics.push(PolicyDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: "server_invalid_url".to_string(),
+                        message: format!(
+                            "server '{name}' url '{url}' must start with http:// or https://"
+                        ),
+                    });
+                }
+            }
+        }
+
+        for (idx, tool) in self.tools.iter().enumerate() {
+            if Glob::new(&tool.pattern).is_err() {
+                diagnostics.push(PolicyDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: "invalid_tool_glob".to_string(),
+                    message: format!(
+                        "tools[{idx}].pattern '{}' is not a valid glob",
+                        tool.pattern
+                    ),
+                });
+            }
+            for sink in &tool.allowed_sinks {
+                if Glob::new(sink).is_err() {
+                    diagnostics.push(PolicyDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: "invalid_allowed_sink_glob".to_string(),
+                        message: format!(
+                            "tools[{idx}].allowed_sinks entry '{sink}' is not a valid glob"
+                        ),
+                    });
+                } else if is_overly_broad_pattern(sink) {
+                    diagnostics.push(PolicyDiagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        code: "overly_broad_allowed_sink".to_string(),
+                        message: format!(
+                            "tools[{idx}] ('{}') has overly broad allowed_sinks pattern '{sink}'",
+                            tool.pattern
+                        ),
+                    });
+                }
+            }
+        }
+
+        for (idx, rule) in self.rules.iter().enumerate() {
+            if Glob::new(&rule.tool_pattern).is_err() {
+                diagnostics.push(PolicyDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: "invalid_rule_tool_glob".to_string(),
+                    message: format!(
+                        "rules[{idx}] ('{}') has invalid tool_pattern '{}'",
+                        rule.name, rule.tool_pattern
+                    ),
+                });
+            }
+            for pg in &rule.path_globs {
+                if GlobBuilder::new(pg).case_insensitive(true).build().is_err() {
+                    diagnostics.push(PolicyDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        code: "invalid_rule_path_glob".to_string(),
+                        message: format!(
+                            "rules[{idx}] ('{}') has invalid path_glob '{pg}'",
+                            rule.name
+                        ),
+                    });
+                }
+            }
+        }
+
+        let has_ssh_deny = self.rules.iter().any(|r| {
+            r.effect == RuleEffect::Deny && r.path_globs.iter().any(|g| g.contains(".ssh"))
+        });
+        if !has_ssh_deny && !self.servers.is_empty() {
+            diagnostics.push(PolicyDiagnostic {
+                severity: DiagnosticSeverity::Warning,
+                code: "missing_ssh_deny_rule".to_string(),
+                message: "no explicit [[rules]] deny entry protects **/.ssh/** writes".to_string(),
+            });
+        }
+
+        diagnostics
     }
 
     /// Classifies a namespaced tool (`<server>__<tool>`) using `[[tools]]`,
@@ -666,35 +916,113 @@ fn extract_exec_command(args: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// Evaluates a glob pattern against a string using `globset`.
+const MAX_GLOB_CACHE_ENTRIES: usize = 2048;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct GlobCacheKey {
+    pattern: String,
+    literal_separator: bool,
+    case_insensitive: bool,
+}
+
+fn glob_cache() -> &'static RwLock<HashMap<GlobCacheKey, Option<GlobMatcher>>> {
+    static CACHE: OnceLock<RwLock<HashMap<GlobCacheKey, Option<GlobMatcher>>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn eval_cached_glob(
+    pattern: &str,
+    value: &str,
+    literal_separator: bool,
+    case_insensitive: bool,
+) -> bool {
+    let key = GlobCacheKey {
+        pattern: pattern.to_string(),
+        literal_separator,
+        case_insensitive,
+    };
+
+    if let Ok(guard) = glob_cache().read() {
+        if let Some(entry) = guard.get(&key) {
+            return entry.as_ref().is_some_and(|m| m.is_match(value));
+        }
+    }
+
+    let compiled = GlobBuilder::new(pattern)
+        .literal_separator(literal_separator)
+        .case_insensitive(case_insensitive)
+        .build()
+        .ok()
+        .map(|g| g.compile_matcher());
+
+    let matched = compiled.as_ref().is_some_and(|m| m.is_match(value));
+
+    if let Ok(mut guard) = glob_cache().write() {
+        if guard.len() >= MAX_GLOB_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(key, compiled);
+    }
+
+    matched
+}
+
+/// Extracts a filesystem-like path from an MCP resource URI (e.g. `file:///workspace/.env`,
+/// `file://.env`, `capring://fs/file://.env`, or `fs://notes/../.env`).
+#[must_use]
+pub fn extract_uri_path(uri: &str) -> Option<String> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+
+    // Strip optional capring://<server>/ routing prefix if present.
+    let inner = if let Some(rest) = without_query.strip_prefix("capring://") {
+        rest.split_once('/').map_or(rest, |(_, tail)| tail)
+    } else {
+        without_query
+    };
+
+    if let Some(after_file) = inner.strip_prefix("file://") {
+        // Handle file:///C:/... on Windows vs file:///etc/passwd vs file://.env
+        let stripped = after_file.strip_prefix("localhost").unwrap_or(after_file);
+        if stripped.len() >= 3
+            && stripped.starts_with('/')
+            && stripped.as_bytes()[1].is_ascii_alphabetic()
+            && stripped.as_bytes()[2] == b':'
+        {
+            return Some(stripped[1..].to_string());
+        }
+        return Some(stripped.to_string());
+    }
+
+    if let Some((_scheme, rest)) = inner.split_once("://") {
+        if !rest.is_empty() {
+            return Some(rest.to_string());
+        }
+        return None;
+    }
+
+    Some(inner.to_string())
+}
+
+/// Evaluates a glob pattern against a string using `globset` (with bounded matcher caching).
 #[must_use]
 pub fn glob_matches(pattern: &str, value: &str) -> bool {
-    let Ok(glob) = Glob::new(pattern) else {
-        return false;
-    };
-    glob.compile_matcher().is_match(value)
+    eval_cached_glob(pattern, value, false, false)
 }
 
 /// Evaluates a glob pattern case-insensitively (for sensitive path & policy rule matching).
 #[must_use]
 pub fn glob_matches_case_insensitive(pattern: &str, value: &str) -> bool {
-    let Ok(glob) = GlobBuilder::new(pattern).case_insensitive(true).build() else {
-        return false;
-    };
-    glob.compile_matcher().is_match(value)
+    eval_cached_glob(pattern, value, false, true)
 }
 
 /// Evaluates a path glob with `literal_separator(true)` so `*` cannot cross `/` boundaries.
 #[must_use]
 pub fn path_glob_matches(pattern: &str, value: &str, case_insensitive: bool) -> bool {
-    let Ok(glob) = GlobBuilder::new(pattern)
-        .literal_separator(true)
-        .case_insensitive(case_insensitive)
-        .build()
-    else {
-        return false;
-    };
-    glob.compile_matcher().is_match(value)
+    eval_cached_glob(pattern, value, true, case_insensitive)
 }
 
 #[cfg(test)]

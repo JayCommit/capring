@@ -5,6 +5,7 @@ pub mod engine;
 pub mod lattice;
 pub mod pin;
 pub mod policy;
+pub mod quarantine;
 pub mod vault;
 
 pub use audit::{
@@ -14,9 +15,14 @@ pub use engine::{Decision, DenyReason, PolicyEvaluator, ProcessedResponse};
 pub use lattice::{Confidentiality, Integrity, LeaseError, SessionTaint, SinkClass, TaintLabel};
 pub use pin::{canonical_json, compute_tool_pin, PinError, PinStore, ToolSchema};
 pub use policy::{
-    extract_path_args, glob_matches, glob_matches_case_insensitive, normalize_path,
-    path_glob_matches, GlobalPolicy, NormalizedPath, PinMode, PolicyConfig, PolicyError,
-    PolicyRule, ResolvedToolPolicy, RuleEffect, ServerConfig, TaskLease, ToolClassification,
+    extract_path_args, extract_uri_path, glob_matches, glob_matches_case_insensitive,
+    normalize_path, path_glob_matches, DiagnosticSeverity, GlobalPolicy, NormalizedPath, PinMode,
+    PolicyConfig, PolicyDiagnostic, PolicyError, PolicyRule, QuarantineConfig, ResolvedToolPolicy,
+    RuleEffect, ServerConfig, TaskLease, ToolClassification,
+};
+pub use quarantine::{
+    deterministic_extract, validate_extracted_object, ExtractionFieldSpec, ExtractionFieldType,
+    ExtractionSchema, QuarantineError, HARD_MAX_FIELDS, HARD_MAX_STRING_LEN,
 };
 pub use vault::{CapVault, HandleViolation, VaultEntry, VaultResult, ZERO_WIDTH_CHARS};
 
@@ -178,6 +184,41 @@ mod proptests {
                 let serialized = serde_json::to_string(event).unwrap();
                 prop_assert!(!serialized.contains(&secret));
             }
+        }
+
+        #[test]
+        fn quarantined_extract_preserves_integrity_and_blocks_secrets(
+            secret in "[A-Za-z0-9_-]{14,28}",
+            untrusted_note in "[A-Za-z0-9 .,!?:;-]{5,40}",
+            num in 1i64..10000i64,
+        ) {
+            let mut eval = PolicyEvaluator::with_in_memory(test_policy());
+            let env_args = serde_json::json!({"path": ".env"});
+            let _ = eval.process_response("fs__read_file", &env_args, &format!("API_KEY={secret}\n"));
+            prop_assert_eq!(eval.taint.context_integrity, Integrity::Trusted);
+
+            let schema_val = serde_json::json!({
+                "properties": {
+                    "priority": { "type": "enum", "values": ["urgent", "normal", "low"] },
+                    "ticket_id": { "type": "integer", "min": 1, "max": 10000, "regex": r"ticket=(\d+)" },
+                    "note": { "type": "string", "max_length": 64, "key": "Note" }
+                },
+                "required": ["priority", "ticket_id"]
+            });
+            let schema = ExtractionSchema::from_json(&schema_val, 256, 32).unwrap();
+
+            // Benign untrusted payload extracts cleanly without dropping integrity.
+            let benign_payload = format!("Priority: urgent\nticket={num}\nNote: {untrusted_note}\n");
+            let extracted = deterministic_extract(&benign_payload, &schema, &eval.vault).unwrap();
+            prop_assert_eq!(&extracted["ticket_id"], &serde_json::json!(num));
+            eval.record_quarantined_extract("inbox__read_email", "deterministic", &["priority".to_string(), "ticket_id".to_string()], false);
+            prop_assert_eq!(eval.taint.context_integrity, Integrity::Trusted);
+
+            // Attempt to smuggle vaulted secret through a string field MUST fail closed.
+            let secret_payload = format!("Priority: urgent\nticket={num}\nNote: {secret}\n");
+            let err = deterministic_extract(&secret_payload, &schema, &eval.vault);
+            let is_secret_blocked = matches!(err, Err(QuarantineError::SecretLeakBlocked { .. }));
+            prop_assert!(is_secret_blocked);
         }
     }
 }

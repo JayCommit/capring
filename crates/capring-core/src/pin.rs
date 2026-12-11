@@ -43,25 +43,48 @@ pub enum PinError {
 /// Serializes a JSON value with all object keys recursively sorted in deterministic order.
 #[must_use]
 pub fn canonical_json(value: &serde_json::Value) -> String {
-    let sorted = sort_json_value(value);
-    serde_json::to_string(&sorted).unwrap_or_else(|_| "null".to_string())
+    let mut buf = String::with_capacity(128);
+    write_canonical_json(&mut buf, value);
+    buf
 }
 
-fn sort_json_value(value: &serde_json::Value) -> serde_json::Value {
+fn write_canonical_json(buf: &mut String, value: &serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {
+            buf.push('{');
             let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
-            entries.sort_by_key(|(a, _)| *a);
-            let mut sorted = serde_json::Map::new();
-            for (k, v) in entries {
-                sorted.insert(k.clone(), sort_json_value(v));
+            entries.sort_by_key(|(k, _)| *k);
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    buf.push(',');
+                }
+                if let Ok(encoded_key) = serde_json::to_string(k) {
+                    buf.push_str(&encoded_key);
+                } else {
+                    buf.push_str("\"\"");
+                }
+                buf.push(':');
+                write_canonical_json(buf, v);
             }
-            serde_json::Value::Object(sorted)
+            buf.push('}');
         }
         serde_json::Value::Array(arr) => {
-            serde_json::Value::Array(arr.iter().map(sort_json_value).collect())
+            buf.push('[');
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    buf.push(',');
+                }
+                write_canonical_json(buf, item);
+            }
+            buf.push(']');
         }
-        other => other.clone(),
+        other => {
+            if let Ok(encoded) = serde_json::to_string(other) {
+                buf.push_str(&encoded);
+            } else {
+                buf.push_str("null");
+            }
+        }
     }
 }
 

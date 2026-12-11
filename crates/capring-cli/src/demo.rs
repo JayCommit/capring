@@ -232,7 +232,32 @@ pub async fn run_demo(with_ui: bool, ui_port: u16, ui_hold_secs: u64) -> Result<
         );
     }
 
-    // Step 1: Read untrusted email -> Brain Taint drops to Untrusted.
+    // Step 0b: Quarantined Extraction (Dual-LLM / Deterministic $0 mode):
+    // Extract typed fields from untrusted inbox WITHOUT dropping session integrity to Untrusted!
+    let q_out = mux
+        .call_tool(
+            "capring__quarantined_extract",
+            json!({
+                "source_tool": "inbox__read_email",
+                "mode": "deterministic",
+                "schema": {
+                    "properties": {
+                        "sender": { "type": "string", "max_length": 64, "key": "From" },
+                        "subject": { "type": "string", "max_length": 64, "key": "Subject" }
+                    },
+                    "required": ["sender", "subject"]
+                }
+            }),
+        )
+        .await?;
+    println!(
+        "  0b. capring__quarantined_extract(inbox__read_email) -> Decision: {:?} | Integrity PRESERVED={:?} | {}",
+        q_out.decision,
+        mux.evaluator().taint.context_integrity,
+        q_out.result.combined_text()
+    );
+
+    // Step 1: Read untrusted email directly -> Brain Taint drops to Untrusted.
     let inbox_out = mux.call_tool("inbox__read_email", json!({})).await?;
     println!(
         "  1. inbox__read_email -> Decision: {:?} | Integrity={:?}, Conf={:?}",

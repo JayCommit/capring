@@ -27,6 +27,17 @@ sensitive_path_globs = [
     "**/secrets.*",
 ]
 
+[quarantine]
+# Built-in `capring__quarantined_extract` Dual-LLM / deterministic extractor meta-tool
+enabled = true
+max_string_len = 256
+max_fields = 32
+timeout_secs = 30
+# Optional BYOK local Ollama or OpenAI-compatible tool-less endpoint for mode = "llm":
+# endpoint_url = "http://127.0.0.1:11434/v1/chat/completions"
+# model = "qwen2.5:3b"
+# api_key_env = "OPENAI_API_KEY"
+
 [servers.inbox]
 command = "capring-mock-mcp"
 args = ["inbox"]

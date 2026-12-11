@@ -7,8 +7,9 @@ use tracing::debug;
 
 use crate::downstream::MuxError;
 use crate::protocol::{
-    JsonRpcRequest, JsonRpcResponse, ToolCallResult, ToolDefinition, JSONRPC_VERSION,
-    MCP_PROTOCOL_VERSION,
+    JsonRpcRequest, JsonRpcResponse, PromptDefinition, PromptGetResult, ResourceDefinition,
+    ResourceReadResult, ResourceTemplateDefinition, ToolCallResult, ToolDefinition,
+    JSONRPC_VERSION, MCP_PROTOCOL_VERSION,
 };
 
 const MAX_SSE_BUFFER_BYTES: usize = 16 * 1024 * 1024;
@@ -19,6 +20,24 @@ struct ToolsListResult {
     tools: Vec<ToolDefinition>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ResourcesListResult {
+    #[serde(default)]
+    resources: Vec<ResourceDefinition>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResourceTemplatesListResult {
+    #[serde(default, rename = "resourceTemplates")]
+    resource_templates: Vec<ResourceTemplateDefinition>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromptsListResult {
+    #[serde(default)]
+    prompts: Vec<PromptDefinition>,
+}
+
 /// MCP downstream client communicating over Streamable HTTP / SSE.
 pub struct HttpDownstreamClient {
     server_name: String,
@@ -27,11 +46,14 @@ pub struct HttpDownstreamClient {
     session_id: Option<String>,
     next_id: u64,
     tools: Vec<ToolDefinition>,
+    resources: Vec<ResourceDefinition>,
+    resource_templates: Vec<ResourceTemplateDefinition>,
+    prompts: Vec<PromptDefinition>,
 }
 
 impl HttpDownstreamClient {
     /// Connects to a downstream MCP server over Streamable HTTP, runs the MCP
-    /// initialization handshake, and fetches its tool definitions.
+    /// initialization handshake, and fetches its tool, resource, and prompt definitions.
     pub async fn connect(server_name: &str, url: &str) -> Result<Self, MuxError> {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
@@ -49,6 +71,9 @@ impl HttpDownstreamClient {
             session_id: None,
             next_id: 1,
             tools: Vec::new(),
+            resources: Vec::new(),
+            resource_templates: Vec::new(),
+            prompts: Vec::new(),
         };
 
         if let Err(err) = this.initialize_handshake().await {
@@ -69,7 +94,11 @@ impl HttpDownstreamClient {
             }
         });
 
-        let _init_result = self.send_request("initialize", Some(init_params)).await?;
+        let init_result = self.send_request("initialize", Some(init_params)).await?;
+        let caps = init_result
+            .get("capabilities")
+            .cloned()
+            .unwrap_or(Value::Null);
 
         self.send_notification("notifications/initialized", None)
             .await?;
@@ -80,14 +109,42 @@ impl HttpDownstreamClient {
                 server: self.server_name.clone(),
                 source,
             })?;
+        self.tools = parsed.tools;
+
+        if caps.get("resources").is_some() {
+            if let Ok(res_val) = self.send_request("resources/list", Some(json!({}))).await {
+                if let Ok(parsed_res) = serde_json::from_value::<ResourcesListResult>(res_val) {
+                    self.resources = parsed_res.resources;
+                }
+            }
+            if let Ok(tpl_val) = self
+                .send_request("resources/templates/list", Some(json!({})))
+                .await
+            {
+                if let Ok(parsed_tpl) =
+                    serde_json::from_value::<ResourceTemplatesListResult>(tpl_val)
+                {
+                    self.resource_templates = parsed_tpl.resource_templates;
+                }
+            }
+        }
+
+        if caps.get("prompts").is_some() {
+            if let Ok(pr_val) = self.send_request("prompts/list", Some(json!({}))).await {
+                if let Ok(parsed_pr) = serde_json::from_value::<PromptsListResult>(pr_val) {
+                    self.prompts = parsed_pr.prompts;
+                }
+            }
+        }
 
         debug!(
             server = %self.server_name,
             url = %self.url,
-            tool_count = parsed.tools.len(),
+            tool_count = self.tools.len(),
+            resource_count = self.resources.len(),
+            prompt_count = self.prompts.len(),
             "downstream HTTP MCP server initialized"
         );
-        self.tools = parsed.tools;
         Ok(())
     }
 
@@ -97,6 +154,29 @@ impl HttpDownstreamClient {
 
     pub fn tools(&self) -> &[ToolDefinition] {
         &self.tools
+    }
+
+    pub fn resources(&self) -> &[ResourceDefinition] {
+        &self.resources
+    }
+
+    pub fn resource_templates(&self) -> &[ResourceTemplateDefinition] {
+        &self.resource_templates
+    }
+
+    pub fn prompts(&self) -> &[PromptDefinition] {
+        &self.prompts
+    }
+
+    pub async fn refresh_tools(&mut self) -> Result<Vec<ToolDefinition>, MuxError> {
+        let tools_result = self.send_request("tools/list", Some(json!({}))).await?;
+        let parsed: ToolsListResult =
+            serde_json::from_value(tools_result).map_err(|source| MuxError::Json {
+                server: self.server_name.clone(),
+                source,
+            })?;
+        self.tools = parsed.tools.clone();
+        Ok(parsed.tools)
     }
 
     pub async fn call_tool(
@@ -109,6 +189,31 @@ impl HttpDownstreamClient {
             "arguments": arguments
         });
         let result = self.send_request("tools/call", Some(params)).await?;
+        serde_json::from_value(result).map_err(|source| MuxError::Json {
+            server: self.server_name.clone(),
+            source,
+        })
+    }
+
+    pub async fn read_resource(&mut self, uri: &str) -> Result<ResourceReadResult, MuxError> {
+        let params = json!({ "uri": uri });
+        let result = self.send_request("resources/read", Some(params)).await?;
+        serde_json::from_value(result).map_err(|source| MuxError::Json {
+            server: self.server_name.clone(),
+            source,
+        })
+    }
+
+    pub async fn get_prompt(
+        &mut self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<PromptGetResult, MuxError> {
+        let params = json!({
+            "name": name,
+            "arguments": arguments
+        });
+        let result = self.send_request("prompts/get", Some(params)).await?;
         serde_json::from_value(result).map_err(|source| MuxError::Json {
             server: self.server_name.clone(),
             source,

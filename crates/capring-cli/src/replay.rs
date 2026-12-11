@@ -189,6 +189,66 @@ pub fn format_replay(events: &[AuditEvent]) -> String {
                     let _ = writeln!(out, "      tool pinned: {pin}");
                 }
             }
+            AuditEventType::ResourceReadAllowed | AuditEventType::ResourceReadBlocked => {
+                let uri = event
+                    .details
+                    .get("uri")
+                    .or_else(|| event.details.get("args").and_then(|a| a.get("uri")))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("<unknown>");
+                let decision = event.decision.as_deref().unwrap_or("unknown");
+                let _ = write!(out, "      resource read: uri={uri} | decision={decision}");
+                if let Some(reason) = &event.reason {
+                    let _ = write!(out, " | reason: {reason}");
+                }
+                let _ = writeln!(out);
+            }
+            AuditEventType::ResourceIngested => {
+                if !event.handles_minted.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "      resource handles minted ({}): {}",
+                        event.handles_minted.len(),
+                        event.handles_minted.join(", ")
+                    );
+                }
+            }
+            AuditEventType::PromptFetched | AuditEventType::PromptBlocked => {
+                let decision = event.decision.as_deref().unwrap_or("unknown");
+                let _ = write!(out, "      prompt decision: {decision}");
+                if let Some(reason) = &event.reason {
+                    let _ = write!(out, " | reason: {reason}");
+                }
+                let _ = writeln!(out);
+            }
+            AuditEventType::QuarantinedExtract => {
+                let source = event
+                    .details
+                    .get("source")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("<unknown>");
+                let mode = event
+                    .details
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("deterministic");
+                let fields = format_json_str_list(event.details.get("extracted_fields"));
+                let _ = writeln!(
+                    out,
+                    "      quarantined extract: source={source}, mode={mode}, fields=[{fields}]"
+                );
+            }
+            AuditEventType::ToolsListChanged => {
+                let server = event
+                    .details
+                    .get("server")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("<unknown>");
+                let _ = writeln!(
+                    out,
+                    "      tools/list_changed: server={server} (re-verifying BLAKE3 pins)"
+                );
+            }
         }
     }
 
@@ -271,6 +331,13 @@ fn event_type_label(event_type: AuditEventType) -> &'static str {
         AuditEventType::SnapshotCreated => "SNAPSHOT_CREATED",
         AuditEventType::WorkspaceRewound => "WORKSPACE_REWOUND",
         AuditEventType::StepUpResolved => "STEP_UP_RESOLVED",
+        AuditEventType::ResourceReadAllowed => "RESOURCE_READ_ALLOWED",
+        AuditEventType::ResourceReadBlocked => "RESOURCE_READ_BLOCKED",
+        AuditEventType::ResourceIngested => "RESOURCE_INGESTED",
+        AuditEventType::PromptFetched => "PROMPT_FETCHED",
+        AuditEventType::PromptBlocked => "PROMPT_BLOCKED",
+        AuditEventType::QuarantinedExtract => "QUARANTINED_EXTRACT",
+        AuditEventType::ToolsListChanged => "TOOLS_LIST_CHANGED",
     }
 }
 

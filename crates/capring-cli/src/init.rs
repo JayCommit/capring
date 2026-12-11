@@ -467,6 +467,7 @@ fn build_policy_config(servers: BTreeMap<String, ServerConfig>) -> PolicyConfig 
 
     PolicyConfig {
         policy: GlobalPolicy::default(),
+        quarantine: capring_core::QuarantineConfig::default(),
         servers,
         tools,
         rules,

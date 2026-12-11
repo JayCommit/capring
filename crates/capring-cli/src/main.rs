@@ -1,4 +1,5 @@
 mod demo;
+mod doctor;
 mod init;
 mod replay;
 
@@ -101,6 +102,24 @@ enum Commands {
     Pins {
         #[command(subcommand)]
         action: PinsAction,
+    },
+    /// Validate capring.toml, test downstream MCP connectivity, verify BLAKE3 pins, and inspect client configs
+    Doctor {
+        /// Path to capring.toml policy configuration
+        #[arg(long, default_value = "examples/capring.toml")]
+        config: PathBuf,
+        /// Path to BLAKE3 tool-schema pin store
+        #[arg(long, default_value = ".capring/pins.json")]
+        pins: PathBuf,
+        /// Optional MCP client JSON config path to check for CapRing wrapping
+        #[arg(long)]
+        client_config: Option<PathBuf>,
+        /// Skip spawning/connecting downstream MCP servers (static checks only)
+        #[arg(long)]
+        skip_connect: bool,
+        /// Emit machine-readable JSON report
+        #[arg(long)]
+        json: bool,
     },
     /// Hidden embedded mock MCP server runner for standalone demo execution
     #[command(name = "__mock", hide = true)]
@@ -337,6 +356,32 @@ async fn main() -> Result<()> {
                 outcome.rendered.len(),
                 outcome.rewound.is_some()
             );
+        }
+        Commands::Doctor {
+            config,
+            pins,
+            client_config,
+            skip_connect,
+            json,
+        } => {
+            let report = doctor::run_doctor(&doctor::DoctorOptions {
+                config,
+                pins,
+                client_config,
+                skip_connect,
+            })
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", report.render_text());
+            }
+            if !report.ok {
+                bail!(
+                    "capring doctor found {} critical issue(s)",
+                    report.fail_count
+                );
+            }
         }
         Commands::Mock { .. } => unreachable!(),
     }
