@@ -255,8 +255,9 @@ impl AuditLedger {
         Ok(())
     }
 
-    /// Reads a JSONL audit ledger from `path` and verifies its full BLAKE3 hash chain.
-    pub fn verify_file(path: &Path) -> Result<usize, AuditTamperError> {
+    /// Reads a JSONL audit ledger from `path`, verifies its full BLAKE3 hash chain,
+    /// and returns the verified events in a single pass.
+    pub fn load_verified(path: &Path) -> Result<Vec<AuditEvent>, AuditTamperError> {
         let contents = std::fs::read_to_string(path)?;
         let mut events = Vec::new();
         for (idx, line) in contents.lines().enumerate() {
@@ -271,7 +272,12 @@ impl AuditLedger {
             events.push(ev);
         }
         Self::verify_chain(&events)?;
-        Ok(events.len())
+        Ok(events)
+    }
+
+    /// Reads a JSONL audit ledger from `path` and verifies its full BLAKE3 hash chain.
+    pub fn verify_file(path: &Path) -> Result<usize, AuditTamperError> {
+        Ok(Self::load_verified(path)?.len())
     }
 }
 

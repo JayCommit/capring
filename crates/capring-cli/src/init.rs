@@ -132,7 +132,9 @@ pub fn run_init(opts: &InitOptions) -> Result<InitOutcome> {
         });
     }
 
-    let backup_path = PathBuf::from(format!("{}.bak", opts.config.display()));
+    let mut backup_os = opts.config.as_os_str().to_os_string();
+    backup_os.push(".bak");
+    let backup_path = PathBuf::from(backup_os);
     fs::write(&backup_path, &raw_bytes)
         .with_context(|| format!("failed to write backup config '{}'", backup_path.display()))?;
 

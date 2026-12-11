@@ -4,6 +4,7 @@ pub mod downstream;
 pub mod http_client;
 pub mod http_server;
 pub mod protocol;
+mod quarantine_exec;
 pub mod router;
 pub mod server;
 

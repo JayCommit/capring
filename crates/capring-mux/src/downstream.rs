@@ -191,10 +191,15 @@ impl DownstreamClient {
         server_name: &str,
         cfg: &ServerConfig,
     ) -> Result<Self, MuxError> {
-        if let Some(url) = &cfg.url {
+        if let Some(url) = cfg.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
             Self::connect_http(server_name, url).await
-        } else {
+        } else if !cfg.command.trim().is_empty() {
             Self::spawn(server_name, &cfg.command, &cfg.args, &cfg.env).await
+        } else {
+            Err(MuxError::Protocol {
+                server: server_name.to_string(),
+                message: "server configuration missing both 'command' and 'url'".to_string(),
+            })
         }
     }
 
@@ -292,9 +297,22 @@ impl DownstreamClient {
         &self.prompts
     }
 
+    /// Returns `true` if this downstream emitted `notifications/tools/list_changed`
+    /// since the last successful `refresh_tools()` call.
+    pub fn is_tools_list_changed(&self) -> bool {
+        match &self.transport {
+            Transport::Stdio { .. } => self.tools_list_changed,
+            Transport::Http(client) => self.tools_list_changed || client.is_tools_list_changed(),
+        }
+    }
+
     /// Returns `true` and clears the flag if this downstream emitted `notifications/tools/list_changed`.
     pub fn take_tools_list_changed(&mut self) -> bool {
-        std::mem::take(&mut self.tools_list_changed)
+        let local = std::mem::take(&mut self.tools_list_changed);
+        match &mut self.transport {
+            Transport::Stdio { .. } => local,
+            Transport::Http(client) => local || client.take_tools_list_changed(),
+        }
     }
 
     /// Re-fetches `tools/list` from the downstream server (used after `notifications/tools/list_changed`).
@@ -507,6 +525,7 @@ impl DownstreamClient {
         expected_id: &Value,
     ) -> Result<JsonRpcResponse, MuxError> {
         let server_name = self.server_name.clone();
+        let tools_list_changed = &mut self.tools_list_changed;
         let (child, stdout) = match &mut self.transport {
             Transport::Stdio { child, stdout, .. } => (child, stdout),
             Transport::Http(_) => {
@@ -517,7 +536,6 @@ impl DownstreamClient {
             }
         };
 
-        let mut saw_tools_list_changed = false;
         let mut raw_buf = Vec::new();
         let response = loop {
             raw_buf.clear();
@@ -552,11 +570,11 @@ impl DownstreamClient {
                 source,
             })?;
 
-            // Track server-initiated notifications while awaiting a response.
+            // Track server-initiated notifications immediately so error/EOF paths cannot drop them.
             if raw.get("id").is_none_or(Value::is_null) && raw.get("method").is_some() {
                 let notif_method = raw.get("method").and_then(Value::as_str).unwrap_or("");
                 if notif_method == "notifications/tools/list_changed" {
-                    saw_tools_list_changed = true;
+                    *tools_list_changed = true;
                 }
                 debug!(
                     server = %server_name,
@@ -585,9 +603,6 @@ impl DownstreamClient {
             break resp;
         };
 
-        if saw_tools_list_changed {
-            self.tools_list_changed = true;
-        }
         Ok(response)
     }
 }

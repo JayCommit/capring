@@ -708,6 +708,7 @@
       let dragStart = { x: 0, y: 0 };
       let ws = null;
       let reconnectDelay = 500;
+      let reconnectTimer = null;
 
       const el = (id) => document.getElementById(id);
       const ALLOWED_PILLS = new Set(["trusted", "internal", "mixed", "secret", "untrusted", "blocked"]);
@@ -967,7 +968,8 @@
             g.appendChild(dot);
           }
 
-          const shortLabel = node.label.length > 16 ? node.label.slice(0, 15) + "…" : node.label;
+          const rawLabel = String(node.label || "");
+          const shortLabel = rawLabel.length > 16 ? rawLabel.slice(0, 15) + "…" : rawLabel;
           const title = svgEl("text", {
             x: 29,
             y: 19,
@@ -1133,7 +1135,11 @@
         }
         feed.replaceChildren();
         for (const ev of [...events].reverse()) {
-          const isBlocked = ev.event_type === "tool_blocked" || ev.decision === "deny";
+          const isBlocked =
+            ev.event_type === "tool_blocked" ||
+            ev.event_type === "resource_read_blocked" ||
+            ev.event_type === "prompt_blocked" ||
+            ev.decision === "deny";
           const item = document.createElement("div");
           item.className = "audit-item" + (isBlocked ? " blocked" : "");
 
@@ -1165,10 +1171,17 @@
       }
 
       async function resolveStepUp(id, action) {
+        const approveBtn = el("step-up-approve-btn");
+        const denyBtn = el("step-up-deny-btn");
+        approveBtn.disabled = true;
+        denyBtn.disabled = true;
         try {
           await fetch(`/api/step-up/${encodeURIComponent(id)}/${action}`, { method: "POST" });
         } catch (_) {
           // Next state push/poll will reconcile
+        } finally {
+          approveBtn.disabled = false;
+          denyBtn.disabled = false;
         }
       }
 
@@ -1212,6 +1225,10 @@
       }
 
       function connectWs() {
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
         const proto = location.protocol === "https:" ? "wss:" : "ws:";
         ws = new WebSocket(`${proto}//${location.host}/ws`);
         ws.onopen = () => {
@@ -1225,7 +1242,12 @@
         };
         ws.onclose = () => {
           setWsStatus("reconnecting");
-          setTimeout(connectWs, reconnectDelay);
+          if (!reconnectTimer) {
+            reconnectTimer = setTimeout(() => {
+              reconnectTimer = null;
+              connectWs();
+            }, reconnectDelay);
+          }
           reconnectDelay = Math.min(reconnectDelay * 1.5, 5000);
         };
         ws.onerror = () => {

@@ -220,5 +220,58 @@ mod proptests {
             let is_secret_blocked = matches!(err, Err(QuarantineError::SecretLeakBlocked { .. }));
             prop_assert!(is_secret_blocked);
         }
+
+        #[test]
+        fn streaming_canonical_json_matches_btreemap_reference(
+            k1 in "[a-zA-Z0-9_\"\\\\]{1,8}",
+            k2 in "[a-zA-Z0-9_\"\\\\]{1,8}",
+            s1 in "[\\PC]{0,16}",
+            n1 in -10_000i64..10_000i64,
+            b1 in any::<bool>(),
+        ) {
+            fn reference_canonical_value(v: &serde_json::Value) -> serde_json::Value {
+                match v {
+                    serde_json::Value::Object(map) => {
+                        let mut sorted = std::collections::BTreeMap::new();
+                        for (k, val) in map {
+                            sorted.insert(k.clone(), reference_canonical_value(val));
+                        }
+                        let mut out = serde_json::Map::new();
+                        for (k, val) in sorted {
+                            out.insert(k, val);
+                        }
+                        serde_json::Value::Object(out)
+                    }
+                    serde_json::Value::Array(arr) => {
+                        serde_json::Value::Array(arr.iter().map(reference_canonical_value).collect())
+                    }
+                    other => other.clone(),
+                }
+            }
+
+            let val = serde_json::json!({
+                k1.clone(): [n1, b1, null, { k2.clone(): s1.clone(), "a": 1 }],
+                "z": { "b": s1.clone(), "a": n1 }
+            });
+            let expected = serde_json::to_string(&reference_canonical_value(&val)).unwrap();
+            prop_assert_eq!(canonical_json(&val), expected);
+
+            let schema = ToolSchema {
+                server: "srv".to_string(),
+                name: k1,
+                description: s1,
+                input_schema: val,
+            };
+            let ref_payload = serde_json::json!({
+                "server": schema.server,
+                "name": schema.name,
+                "description": schema.description,
+                "input_schema": schema.input_schema,
+            });
+            let ref_hash = blake3::hash(canonical_json(&ref_payload).as_bytes())
+                .to_hex()
+                .to_string();
+            prop_assert_eq!(compute_tool_pin(&schema), ref_hash);
+        }
     }
 }

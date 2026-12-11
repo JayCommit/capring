@@ -13,33 +13,14 @@ pub struct ReplayOutcome {
     pub rewound: Option<RewindReport>,
 }
 
-/// Verifies the BLAKE3 hash chain of `audit_log` first (fail-closed) and parses all events.
+/// Verifies the BLAKE3 hash chain of `audit_log` and returns all verified events in a single pass.
 pub fn load_verified_events(audit_log: &Path) -> Result<Vec<AuditEvent>> {
-    AuditLedger::verify_file(audit_log).with_context(|| {
+    AuditLedger::load_verified(audit_log).with_context(|| {
         format!(
             "audit chain verification failed for '{}'",
             audit_log.display()
         )
-    })?;
-
-    let contents = std::fs::read_to_string(audit_log)
-        .with_context(|| format!("failed to read audit log '{}'", audit_log.display()))?;
-    let mut events = Vec::new();
-    for (idx, line) in contents.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let event: AuditEvent = serde_json::from_str(line).with_context(|| {
-            format!(
-                "failed to parse audit event at line {} in '{}'",
-                idx + 1,
-                audit_log.display()
-            )
-        })?;
-        events.push(event);
-    }
-
-    Ok(events)
+    })
 }
 
 /// Renders a human-readable chronological session replay from verified audit events.
@@ -123,7 +104,9 @@ pub fn format_replay(events: &[AuditEvent]) -> String {
                 }
                 let _ = writeln!(out);
 
-                if has_handle_deref_context(event) {
+                if event.event_type == AuditEventType::ToolAllowed
+                    && has_handle_deref_context(event)
+                {
                     let handles = collect_cap_handles(&event.details);
                     if handles.is_empty() {
                         let _ = writeln!(out, "      handle deref: [CAP_HANDLE] -> downstream");
@@ -565,5 +548,27 @@ mod tests {
 
         let err = run_replay(&audit_path, None, dir.path()).unwrap_err();
         assert!(err.to_string().contains("audit chain verification failed"));
+    }
+
+    #[test]
+    fn replay_does_not_claim_handle_deref_on_blocked_call() {
+        let mut eval = PolicyEvaluator::with_in_memory(example_policy());
+        let env_args = json!({ "path": ".env" });
+        let env_resp = eval.process_response(
+            "fs__read_file",
+            &env_args,
+            "DATABASE_URL=postgres://admin:secret@db.internal:5432/prod\n",
+        );
+        let handle = env_resp.handles_minted[0].clone();
+
+        // Attempting to redirect handle to github__create_comment is blocked, never dereferenced.
+        let dec = eval.evaluate(
+            "github__create_comment",
+            &json!({ "issue": 1, "body": handle }),
+        );
+        assert!(matches!(dec, Decision::Deny(_)));
+
+        let rendered = format_replay(eval.audit.events());
+        assert!(!rendered.contains("handle deref:"));
     }
 }

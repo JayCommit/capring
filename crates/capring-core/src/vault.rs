@@ -704,6 +704,63 @@ impl CapVault {
             .values()
             .any(|e| !e.secret.is_empty() && text.contains(e.secret.as_str()))
     }
+
+    /// Returns `true` if `text` matches any high-confidence secret regex (PEM private key,
+    /// AWS access key, GitHub token, `sk-` API key, or database URI with credentials),
+    /// including after stripping whitespace and zero-width characters.
+    #[must_use]
+    pub fn contains_high_confidence_secret(text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        if secret_regexes().iter().any(|(_, re)| re.is_match(text)) {
+            return true;
+        }
+        if has_whitespace_or_zw(text) {
+            let stripped = strip_whitespace_and_zw(text);
+            if secret_regexes()
+                .iter()
+                .any(|(_, re)| re.is_match(&stripped))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Read-only check returning `true` if `text` contains any vaulted secret (raw or
+    /// smuggled via base64/base64url/hex/reversed/URL-encoding/whitespace/zero-width)
+    /// OR any high-confidence unvaulted secret regex match.
+    #[must_use]
+    pub fn contains_secret_or_smuggling(&self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        if self.contains_any_raw_secret(text) || Self::contains_high_confidence_secret(text) {
+            return true;
+        }
+        if !self.entries.is_empty() && self.scan_text_variants(text, "secret").is_some() {
+            return true;
+        }
+        false
+    }
+
+    /// Replaces any vaulted raw secrets, `<<CAP:v1:...>>` handles, and high-confidence
+    /// secret regex matches in `text` with `[REDACTED]`.
+    #[must_use]
+    pub fn scrub_handles_and_secrets(&self, text: &str) -> String {
+        if text.is_empty() {
+            return String::new();
+        }
+        let mut out = self.scrub_raw_secrets(text);
+        out = handle_regex().replace_all(&out, "[REDACTED]").into_owned();
+        for (_name, re) in secret_regexes() {
+            if re.is_match(&out) {
+                out = re.replace_all(&out, "[REDACTED]").into_owned();
+            }
+        }
+        out
+    }
 }
 
 fn is_single_handle(s: &str) -> bool {
@@ -780,7 +837,7 @@ fn strip_whitespace_and_zw(s: &str) -> Zeroizing<String> {
     )
 }
 
-fn iterative_percent_decode(input: &str, plus_as_space: bool) -> Zeroizing<String> {
+pub(crate) fn iterative_percent_decode(input: &str, plus_as_space: bool) -> Zeroizing<String> {
     let mut current = Zeroizing::new(input.to_string());
     for _ in 0..MAX_PERCENT_DECODE_ROUNDS {
         let next = percent_decode(&current, plus_as_space);

@@ -413,9 +413,13 @@ impl PolicyEvaluator {
         }
 
         // 7. Explicit TOML [[rules]] evaluation (Deny > Approve > Allow).
-        if let Some(decision) =
-            self.evaluate_explicit_rules(namespaced_tool, &norm_paths, args, deferred_step_up)
-        {
+        if let Some(decision) = self.evaluate_explicit_rules(
+            AuditEventType::ToolBlocked,
+            namespaced_tool,
+            &norm_paths,
+            args,
+            deferred_step_up,
+        ) {
             return decision;
         }
 
@@ -437,6 +441,7 @@ impl PolicyEvaluator {
 
     fn evaluate_explicit_rules(
         &mut self,
+        deny_event: AuditEventType,
         namespaced_tool: &str,
         norm_paths: &[NormalizedPath],
         args: &serde_json::Value,
@@ -477,7 +482,8 @@ impl PolicyEvaluator {
         }
 
         if let Some(rule_name) = deny_match {
-            return Some(self.deny(
+            return Some(self.deny_with_event(
+                deny_event,
                 namespaced_tool,
                 args,
                 DenyReason::ExplicitRuleDenied {
@@ -511,22 +517,7 @@ impl PolicyEvaluator {
         args: &serde_json::Value,
         reason: DenyReason,
     ) -> Decision {
-        let safe_args = self.redact_args_for_audit(args);
-        let safe_reason_str = self.vault.scrub_raw_secrets(&reason.to_string());
-        let safe_reason_val =
-            self.redact_args_for_audit(&serde_json::to_value(&reason).unwrap_or_default());
-        self.record_audit(
-            AuditEventType::ToolBlocked,
-            namespaced_tool,
-            Some("deny".to_string()),
-            Some(safe_reason_str),
-            Vec::new(),
-            serde_json::json!({
-                "reason": safe_reason_val,
-                "args": safe_args,
-            }),
-        );
-        Decision::Deny(reason)
+        self.deny_with_event(AuditEventType::ToolBlocked, namespaced_tool, args, reason)
     }
 
     fn pending_step_up(
@@ -645,11 +636,43 @@ impl PolicyEvaluator {
         }
     }
 
-    /// Evaluates an upstream MCP `resources/read` request against path-traversal,
-    /// active `TaskLease`, and explicit `[[rules]]` checks.
+    /// Evaluates an upstream MCP `resources/read` request against capability-handle,
+    /// path-traversal, active `TaskLease`, and explicit `[[rules]]` checks.
     pub fn evaluate_resource_read(&mut self, server: &str, uri: &str) -> Decision {
         let synthetic_tool = format!("{server}__resources_read");
         let args = serde_json::json!({ "uri": uri });
+        let resolved = self.policy.classify_tool(&synthetic_tool);
+
+        if let Err(violation) =
+            self.vault
+                .validate_handles(&args, &synthetic_tool, resolved.sink_class)
+        {
+            let reason = match violation {
+                HandleViolation::InvalidCapabilityHandle(handle) => {
+                    DenyReason::InvalidCapabilityHandle { handle }
+                }
+                HandleViolation::HandleSinkViolation {
+                    handle,
+                    target_tool,
+                } => DenyReason::HandleSinkViolation {
+                    handle,
+                    target_tool,
+                },
+                HandleViolation::HandleExfiltrationBlocked {
+                    handle,
+                    target_tool,
+                } => DenyReason::HandleExfiltrationBlocked {
+                    handle,
+                    target_tool,
+                },
+            };
+            return self.deny_with_event(
+                AuditEventType::ResourceReadBlocked,
+                &synthetic_tool,
+                &args,
+                reason,
+            );
+        }
 
         let norm_path = extract_uri_path(uri).map(|p| normalize_path(&p));
         if let Some(norm) = &norm_path {
@@ -671,10 +694,11 @@ impl PolicyEvaluator {
             if !lease.matches_tool(&synthetic_tool)
                 && !lease.matches_tool(&format!("{server}__read_file"))
             {
+                let safe_uri = self.vault.scrub_raw_secrets(uri);
                 let reason = DenyReason::TaskLeaseViolation {
                     tool: synthetic_tool.clone(),
                     detail: format!(
-                        "resource read '{uri}' on server '{server}' not permitted by lease '{}'",
+                        "resource read '{safe_uri}' on server '{server}' not permitted by lease '{}'",
                         lease.id
                     ),
                 };
@@ -688,9 +712,13 @@ impl PolicyEvaluator {
         }
 
         let norm_slice: Vec<NormalizedPath> = norm_path.into_iter().collect();
-        if let Some(decision) =
-            self.evaluate_explicit_rules(&synthetic_tool, &norm_slice, &args, None)
-        {
+        if let Some(decision) = self.evaluate_explicit_rules(
+            AuditEventType::ResourceReadBlocked,
+            &synthetic_tool,
+            &norm_slice,
+            &args,
+            None,
+        ) {
             return decision;
         }
 
@@ -715,7 +743,8 @@ impl PolicyEvaluator {
         content_text: &str,
     ) -> ProcessedResponse {
         let synthetic_tool = format!("{server}__resources_read");
-        let source_id = format!("{server}__resource:{uri}");
+        let safe_uri = self.vault.scrub_raw_secrets(uri);
+        let source_id = format!("{server}__resource:{safe_uri}");
         let zero_width_detected = content_text.chars().any(|c| ZERO_WIDTH_CHARS.contains(&c));
 
         let cleaned: String = if zero_width_detected && self.policy.policy.strip_zero_width {
@@ -848,9 +877,13 @@ impl PolicyEvaluator {
             }
         }
 
-        if let Some(decision) =
-            self.evaluate_explicit_rules(namespaced_prompt, &norm_paths, args, None)
-        {
+        if let Some(decision) = self.evaluate_explicit_rules(
+            AuditEventType::PromptBlocked,
+            namespaced_prompt,
+            &norm_paths,
+            args,
+            None,
+        ) {
             return decision;
         }
 
@@ -955,6 +988,13 @@ impl PolicyEvaluator {
     #[must_use]
     pub fn scrub_secrets(&self, text: &str) -> String {
         self.vault.scrub_raw_secrets(text)
+    }
+
+    /// Replaces vaulted raw secrets, `<<CAP:v1:...>>` handles, and high-confidence
+    /// secret patterns in `text` with `[REDACTED]`.
+    #[must_use]
+    pub fn scrub_handles_and_secrets(&self, text: &str) -> String {
+        self.vault.scrub_handles_and_secrets(text)
     }
 
     /// Recursively redacts any vaulted raw secrets from both JSON keys and string values

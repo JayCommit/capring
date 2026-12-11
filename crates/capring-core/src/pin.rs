@@ -91,14 +91,27 @@ fn write_canonical_json(buf: &mut String, value: &serde_json::Value) {
 /// Computes the BLAKE3 hex digest over the canonical JSON of `ToolSchema`.
 #[must_use]
 pub fn compute_tool_pin(schema: &ToolSchema) -> String {
-    let payload = serde_json::json!({
-        "server": schema.server,
-        "name": schema.name,
-        "description": schema.description,
-        "input_schema": schema.input_schema,
-    });
-    let canon = canonical_json(&payload);
-    blake3::hash(canon.as_bytes()).to_hex().to_string()
+    // Keys are emitted in exact lexicographical order matching `canonical_json(&json!({...}))`:
+    // "description", "input_schema", "name", "server" — avoiding cloning `input_schema`.
+    let mut buf = String::with_capacity(256);
+    buf.push_str("{\"description\":");
+    write_json_str(&mut buf, &schema.description);
+    buf.push_str(",\"input_schema\":");
+    write_canonical_json(&mut buf, &schema.input_schema);
+    buf.push_str(",\"name\":");
+    write_json_str(&mut buf, &schema.name);
+    buf.push_str(",\"server\":");
+    write_json_str(&mut buf, &schema.server);
+    buf.push('}');
+    blake3::hash(buf.as_bytes()).to_hex().to_string()
+}
+
+fn write_json_str(buf: &mut String, s: &str) {
+    if let Ok(encoded) = serde_json::to_string(s) {
+        buf.push_str(&encoded);
+    } else {
+        buf.push_str("\"\"");
+    }
 }
 
 /// Persistent map of `<server>__<tool>` namespaced names to BLAKE3 schema pins.

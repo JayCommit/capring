@@ -232,7 +232,7 @@ impl UiHub {
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
-            .map(audit_event_to_ui)
+            .map(|ev| audit_event_to_ui(ev, evaluator))
             .collect();
 
         {
@@ -569,8 +569,15 @@ async fn index_handler() -> impl IntoResponse {
     )
 }
 
-async fn state_handler(State(hub): State<Arc<UiHub>>) -> Json<UiStateSnapshot> {
-    Json(hub.state_snapshot())
+async fn state_handler(headers: HeaderMap, State(hub): State<Arc<UiHub>>) -> Response {
+    if !is_allowed_localhost_origin(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "cross-origin state request denied" })),
+        )
+            .into_response();
+    }
+    Json(hub.state_snapshot()).into_response()
 }
 
 async fn ws_handler(
@@ -822,14 +829,14 @@ fn event_type_str(event_type: AuditEventType) -> &'static str {
     }
 }
 
-fn audit_event_to_ui(ev: &AuditEvent) -> UiAuditItem {
+fn audit_event_to_ui(ev: &AuditEvent, evaluator: &PolicyEvaluator) -> UiAuditItem {
     UiAuditItem {
         seq: ev.seq,
         timestamp: ev.timestamp.clone(),
         event_type: event_type_str(ev.event_type).to_string(),
-        tool: ev.tool.clone(),
+        tool: evaluator.scrub_secrets(&ev.tool),
         decision: ev.decision.clone(),
-        reason: ev.reason.clone(),
+        reason: ev.reason.as_deref().map(|r| evaluator.scrub_secrets(r)),
         confidentiality: ev.confidentiality,
         integrity: ev.integrity,
         hash_prefix: ev.hash.chars().take(12).collect(),
@@ -889,10 +896,11 @@ fn build_causal_graph(
             evaluator.taint.context_confidentiality,
             evaluator.taint.context_integrity,
         ));
-        let node_id = format!("source:{src}");
+        let safe_src = evaluator.scrub_secrets(src);
+        let node_id = format!("source:{safe_src}");
         nodes.push(GraphNode {
             id: node_id.clone(),
-            label: src.clone(),
+            label: safe_src,
             kind: "source".to_string(),
             confidentiality: conf,
             integrity: integ,
@@ -983,7 +991,7 @@ fn build_causal_graph(
 
         nodes.push(GraphNode {
             id: node_id.clone(),
-            label: ev.tool.clone(),
+            label: evaluator.scrub_secrets(&ev.tool),
             kind,
             confidentiality: ev.confidentiality,
             integrity: ev.integrity,
@@ -992,7 +1000,7 @@ fn build_causal_graph(
         edges.push(GraphEdge {
             from: "session".to_string(),
             to: node_id,
-            label: edge_label,
+            label: evaluator.scrub_secrets(&edge_label),
             blocked,
         });
     }
@@ -1296,7 +1304,15 @@ mod tests {
             Some("nosniff")
         );
 
-        // Cross-origin POSTs must be denied with 403 Forbidden.
+        // Cross-origin POSTs and /api/state must be denied with 403 Forbidden.
+        let evil_state = client
+            .get(format!("{}/api/state", handle.url()))
+            .header(header::ORIGIN, "https://attacker.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evil_state.status(), reqwest::StatusCode::FORBIDDEN);
+
         let evil_approve = client
             .post(format!("{}/api/step-up/{step_id}/approve", handle.url()))
             .header(header::ORIGIN, "https://attacker.example")

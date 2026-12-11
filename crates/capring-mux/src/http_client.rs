@@ -49,6 +49,7 @@ pub struct HttpDownstreamClient {
     resources: Vec<ResourceDefinition>,
     resource_templates: Vec<ResourceTemplateDefinition>,
     prompts: Vec<PromptDefinition>,
+    tools_list_changed: bool,
 }
 
 impl HttpDownstreamClient {
@@ -74,6 +75,7 @@ impl HttpDownstreamClient {
             resources: Vec::new(),
             resource_templates: Vec::new(),
             prompts: Vec::new(),
+            tools_list_changed: false,
         };
 
         if let Err(err) = this.initialize_handshake().await {
@@ -168,6 +170,18 @@ impl HttpDownstreamClient {
         &self.prompts
     }
 
+    pub fn is_tools_list_changed(&self) -> bool {
+        self.tools_list_changed
+    }
+
+    pub fn clear_tools_list_changed(&mut self) {
+        self.tools_list_changed = false;
+    }
+
+    pub fn take_tools_list_changed(&mut self) -> bool {
+        std::mem::take(&mut self.tools_list_changed)
+    }
+
     pub async fn refresh_tools(&mut self) -> Result<Vec<ToolDefinition>, MuxError> {
         let tools_result = self.send_request("tools/list", Some(json!({}))).await?;
         let parsed: ToolsListResult =
@@ -176,6 +190,7 @@ impl HttpDownstreamClient {
                 source,
             })?;
         self.tools = parsed.tools.clone();
+        self.tools_list_changed = false;
         Ok(parsed.tools)
     }
 
@@ -382,7 +397,7 @@ impl HttpDownstreamClient {
     }
 
     async fn read_sse_response(
-        &self,
+        &mut self,
         resp: reqwest::Response,
         expected_id: &Value,
     ) -> Result<JsonRpcResponse, MuxError> {
@@ -416,7 +431,7 @@ impl HttpDownstreamClient {
     }
 
     fn parse_sse_text_response(
-        &self,
+        &mut self,
         body: &str,
         expected_id: &Value,
     ) -> Result<JsonRpcResponse, MuxError> {
@@ -437,7 +452,7 @@ impl HttpDownstreamClient {
     }
 
     fn handle_sse_event(
-        &self,
+        &mut self,
         event: SseEvent,
         expected_id: &Value,
     ) -> Result<Option<JsonRpcResponse>, MuxError> {
@@ -462,10 +477,14 @@ impl HttpDownstreamClient {
         })?;
 
         if raw.get("id").is_none_or(Value::is_null) && raw.get("method").is_some() {
+            let notif_method = raw.get("method").and_then(Value::as_str).unwrap_or("");
+            if notif_method == "notifications/tools/list_changed" {
+                self.tools_list_changed = true;
+            }
             debug!(
                 server = %self.server_name,
-                method = ?raw.get("method"),
-                "ignoring downstream SSE notification"
+                method = %notif_method,
+                "observed downstream SSE notification"
             );
             return Ok(None);
         }

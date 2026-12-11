@@ -4,7 +4,7 @@ use serde_json::Value;
 pub const JSONRPC_VERSION: &str = "2.0";
 /// Default MCP protocol version echoed when a client omits `protocolVersion`.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
-/// Latest MCP protocol revision supported by CapRing v0.0.2 (including 2026-07-28 stateless discovery).
+/// Latest MCP protocol revision supported by CapRing (including 2026-07-28 stateless discovery).
 pub const MCP_LATEST_PROTOCOL_VERSION: &str = "2026-07-28";
 /// All MCP protocol revisions accepted during `initialize` negotiation and `server/discover`.
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[

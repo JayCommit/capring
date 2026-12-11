@@ -266,7 +266,7 @@ pub async fn run_doctor(opts: &DoctorOptions) -> Result<DoctorReport> {
                                             status,
                                             detail: format!(
                                                 "unpinned (live={}); run `capring pins update`",
-                                                &actual[..12.min(actual.len())]
+                                                actual.chars().take(12).collect::<String>()
                                             ),
                                         });
                                     }
@@ -402,6 +402,22 @@ fn discover_local_client_configs() -> Vec<PathBuf> {
         let home_dir = PathBuf::from(home);
         paths.push(home_dir.join(".claude.json"));
         paths.push(home_dir.join(".cursor").join("mcp.json"));
+        #[cfg(target_os = "macos")]
+        paths.push(
+            home_dir
+                .join("Library")
+                .join("Application Support")
+                .join("Claude")
+                .join("claude_desktop_config.json"),
+        );
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        paths.push(
+            PathBuf::from(appdata)
+                .join("Claude")
+                .join("claude_desktop_config.json"),
+        );
     }
     paths
 }

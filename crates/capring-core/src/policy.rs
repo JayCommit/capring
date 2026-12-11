@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::lattice::{Confidentiality, Integrity, LeaseError, SinkClass};
+use crate::vault::iterative_percent_decode;
 
 /// Errors returned while loading or parsing a [`PolicyConfig`].
 #[derive(Debug, Error)]
@@ -712,8 +713,8 @@ fn normalize_glob_pattern(raw: &str) -> String {
 /// resolves `.` and `..`, and sets `escapes_root = true` if `..` pops past root.
 #[must_use]
 pub fn normalize_path(raw: &str) -> NormalizedPath {
+    let mut escapes_root = raw.contains('\0');
     let s = raw.trim().replace('\\', "/");
-    let mut escapes_root = false;
 
     if s.starts_with('~') {
         let (home_prefix, rest) = match s.split_once('/') {
@@ -916,18 +917,22 @@ fn extract_exec_command(args: &serde_json::Value) -> Option<String> {
     }
 }
 
-const MAX_GLOB_CACHE_ENTRIES: usize = 2048;
+const MAX_GLOB_CACHE_ENTRIES_PER_SHARD: usize = 512;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct GlobCacheKey {
-    pattern: String,
-    literal_separator: bool,
-    case_insensitive: bool,
-}
+type GlobCacheShard = RwLock<HashMap<String, Option<GlobMatcher>>>;
 
-fn glob_cache() -> &'static RwLock<HashMap<GlobCacheKey, Option<GlobMatcher>>> {
-    static CACHE: OnceLock<RwLock<HashMap<GlobCacheKey, Option<GlobMatcher>>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+fn glob_cache_shard(literal_separator: bool, case_insensitive: bool) -> &'static GlobCacheShard {
+    static SHARDS: OnceLock<[GlobCacheShard; 4]> = OnceLock::new();
+    let shards = SHARDS.get_or_init(|| {
+        [
+            RwLock::new(HashMap::new()),
+            RwLock::new(HashMap::new()),
+            RwLock::new(HashMap::new()),
+            RwLock::new(HashMap::new()),
+        ]
+    });
+    let idx = (usize::from(literal_separator) << 1) | usize::from(case_insensitive);
+    &shards[idx]
 }
 
 fn eval_cached_glob(
@@ -936,14 +941,10 @@ fn eval_cached_glob(
     literal_separator: bool,
     case_insensitive: bool,
 ) -> bool {
-    let key = GlobCacheKey {
-        pattern: pattern.to_string(),
-        literal_separator,
-        case_insensitive,
-    };
+    let shard = glob_cache_shard(literal_separator, case_insensitive);
 
-    if let Ok(guard) = glob_cache().read() {
-        if let Some(entry) = guard.get(&key) {
+    if let Ok(guard) = shard.read() {
+        if let Some(entry) = guard.get(pattern) {
             return entry.as_ref().is_some_and(|m| m.is_match(value));
         }
     }
@@ -957,18 +958,32 @@ fn eval_cached_glob(
 
     let matched = compiled.as_ref().is_some_and(|m| m.is_match(value));
 
-    if let Ok(mut guard) = glob_cache().write() {
-        if guard.len() >= MAX_GLOB_CACHE_ENTRIES {
+    if let Ok(mut guard) = shard.write() {
+        if guard.len() >= MAX_GLOB_CACHE_ENTRIES_PER_SHARD {
             guard.clear();
         }
-        guard.insert(key, compiled);
+        guard.insert(pattern.to_string(), compiled);
     }
 
     matched
 }
 
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) {
+        let (head, tail) = s.split_at(prefix.len());
+        if head.eq_ignore_ascii_case(prefix) {
+            return Some(tail);
+        }
+    }
+    None
+}
+
 /// Extracts a filesystem-like path from an MCP resource URI (e.g. `file:///workspace/.env`,
 /// `file://.env`, `capring://fs/file://.env`, or `fs://notes/../.env`).
+///
+/// Handles case-insensitive URI schemes (`FILE://`, `CAPRING://`) and iteratively
+/// percent-decodes encoded path segments (`%2e%2e`, `%252e`, `%5c`, `%2f`, `C%3A`, `%00`)
+/// so encoded traversal and sensitive-file bypasses are normalized fail-closed.
 #[must_use]
 pub fn extract_uri_path(uri: &str) -> Option<String> {
     let trimmed = uri.trim();
@@ -977,34 +992,38 @@ pub fn extract_uri_path(uri: &str) -> Option<String> {
     }
     let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
 
-    // Strip optional capring://<server>/ routing prefix if present.
-    let inner = if let Some(rest) = without_query.strip_prefix("capring://") {
+    // Strip optional capring://<server>/ routing prefix case-insensitively.
+    let inner = if let Some(rest) = strip_prefix_ascii_ci(without_query, "capring://") {
         rest.split_once('/').map_or(rest, |(_, tail)| tail)
     } else {
         without_query
     };
 
-    if let Some(after_file) = inner.strip_prefix("file://") {
-        // Handle file:///C:/... on Windows vs file:///etc/passwd vs file://.env
-        let stripped = after_file.strip_prefix("localhost").unwrap_or(after_file);
-        if stripped.len() >= 3
-            && stripped.starts_with('/')
-            && stripped.as_bytes()[1].is_ascii_alphabetic()
-            && stripped.as_bytes()[2] == b':'
+    if let Some(after_file) = strip_prefix_ascii_ci(inner, "file://") {
+        // Strip optional localhost authority (case-insensitive) and decode percent-escapes.
+        let without_host = strip_prefix_ascii_ci(after_file, "localhost").unwrap_or(after_file);
+        let decoded = iterative_percent_decode(without_host, false);
+        let normalized = decoded.replace('\\', "/");
+        if normalized.len() >= 3
+            && normalized.starts_with('/')
+            && normalized.as_bytes()[1].is_ascii_alphabetic()
+            && normalized.as_bytes()[2] == b':'
         {
-            return Some(stripped[1..].to_string());
+            return Some(normalized[1..].to_string());
         }
-        return Some(stripped.to_string());
+        return Some(normalized);
     }
 
     if let Some((_scheme, rest)) = inner.split_once("://") {
         if !rest.is_empty() {
-            return Some(rest.to_string());
+            let decoded = iterative_percent_decode(rest, false);
+            return Some(decoded.to_string());
         }
         return None;
     }
 
-    Some(inner.to_string())
+    let decoded = iterative_percent_decode(inner, false);
+    Some(decoded.to_string())
 }
 
 /// Evaluates a glob pattern against a string using `globset` (with bounded matcher caching).
@@ -1205,6 +1224,59 @@ default_integrity = "untrusted"
                 !lease.matches_exec(&serde_json::json!({"command": injection})),
                 "exec injection '{injection}' must be rejected"
             );
+        }
+    }
+
+    #[test]
+    fn extract_uri_path_blocks_percent_encoded_and_case_varied_traversal() {
+        let cfg = PolicyConfig::default();
+
+        for traversal in [
+            "file://%2e%2e/%2e%2e/.env",
+            "file://%252e%252e/.env",
+            "FILE://notes/..%5c..%5c.env",
+            "capring://fs/file://notes/%2e%2e/%2e%2e/.env",
+            "file:///workspace/.env%00.txt",
+        ] {
+            let extracted = extract_uri_path(traversal).expect("uri should extract");
+            let norm = normalize_path(&extracted);
+            assert!(
+                norm.escapes_root,
+                "expected '{traversal}' -> '{extracted}' to set escapes_root"
+            );
+        }
+
+        for sensitive in [
+            "FILE:///workspace/%2eenv",
+            "FILE://LOCALHOST/C%3A/Users/Alice/.env",
+            "CAPRING://fs/file:///.%65nv",
+            "file:///.ssh/id_rsa",
+        ] {
+            let extracted = extract_uri_path(sensitive).expect("uri should extract");
+            let norm = normalize_path(&extracted);
+            assert!(
+                cfg.is_sensitive_path(&norm),
+                "expected '{sensitive}' -> '{}' to be classified sensitive",
+                norm.canonical
+            );
+        }
+    }
+
+    #[test]
+    fn glob_cache_isolates_case_and_literal_separator_shards_and_evicts() {
+        // Same pattern across different modes must never collide in cache.
+        assert!(!glob_matches("notes/*.md", "NOTES/a.md"));
+        assert!(glob_matches_case_insensitive("notes/*.md", "NOTES/a.md"));
+        assert!(glob_matches("notes/*", "notes/sub/a.md"));
+        assert!(!path_glob_matches("notes/*", "notes/sub/a.md", false));
+        assert!(path_glob_matches("notes/*", "NOTES/a.md", true));
+        assert!(!path_glob_matches("notes/*", "NOTES/a.md", false));
+
+        // Exceed shard capacity (512) to exercise bounded eviction cleanly.
+        for i in 0..600 {
+            let pat = format!("tool_{i}__*");
+            let val = format!("tool_{i}__call");
+            assert!(glob_matches(&pat, &val));
         }
     }
 }

@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
@@ -17,6 +17,48 @@ use crate::vault::{CapVault, ZERO_WIDTH_CHARS};
 pub const HARD_MAX_STRING_LEN: usize = 1024;
 /// Hard ceiling for number of fields in a single extraction schema.
 pub const HARD_MAX_FIELDS: usize = 128;
+/// Maximum byte length of a schema-supplied regex or pattern.
+const MAX_REGEX_PATTERN_LEN: usize = 512;
+/// Compiled regex NFA/DFA size cap to prevent schema-supplied regex memory DoS.
+const REGEX_SIZE_LIMIT: usize = 64 * 1024;
+
+/// Unicode bidirectional override characters commonly abused in Trojan Source / prompt injection.
+const BIDI_CONTROL_CHARS: &[char] = &[
+    '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}',
+    '\u{2069}',
+];
+
+fn is_hidden_control_char(c: char) -> bool {
+    ZERO_WIDTH_CHARS.contains(&c) || BIDI_CONTROL_CHARS.contains(&c)
+}
+
+fn strip_hidden_controls(s: &str) -> String {
+    s.chars().filter(|c| !is_hidden_control_char(*c)).collect()
+}
+
+fn compile_bounded_regex(pattern: &str) -> Result<Regex, String> {
+    if pattern.len() > MAX_REGEX_PATTERN_LEN {
+        return Err(format!(
+            "regex exceeds maximum length of {MAX_REGEX_PATTERN_LEN} bytes"
+        ));
+    }
+    RegexBuilder::new(pattern)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .dfa_size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|err| err.to_string())
+}
+
+fn contains_cap_handle_marker(text: &str) -> bool {
+    if text.to_ascii_lowercase().contains("<<cap:") {
+        return true;
+    }
+    let compact: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && !is_hidden_control_char(*c))
+        .collect();
+    compact.to_ascii_lowercase().contains("<<cap:")
+}
 
 /// Errors returned while parsing an extraction schema or validating quarantined output.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -106,15 +148,7 @@ impl ExtractionSchema {
             let props_map = props.as_object().ok_or_else(|| {
                 QuarantineError::InvalidSchema("'properties' must be a JSON object".to_string())
             })?;
-            let reqs: Vec<String> = obj
-                .get("required")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(ToString::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let reqs = parse_required_list(obj.get("required"), props_map)?;
             (props_map, reqs)
         } else {
             (obj, Vec::new())
@@ -131,9 +165,14 @@ impl ExtractionSchema {
 
         let mut fields = BTreeMap::new();
         for (name, spec_val) in props_obj {
-            if name.trim().is_empty() {
+            if name.trim().is_empty()
+                || name
+                    .chars()
+                    .any(|c| c.is_control() || is_hidden_control_char(c))
+                || contains_cap_handle_marker(name)
+            {
                 return Err(QuarantineError::InvalidSchema(
-                    "field name must not be empty".to_string(),
+                    "field name is empty or contains disallowed characters".to_string(),
                 ));
             }
             let spec_obj = spec_val.as_object().ok_or_else(|| {
@@ -142,18 +181,23 @@ impl ExtractionSchema {
                 ))
             })?;
 
-            let explicit_required = spec_obj
-                .get("required")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let explicit_required = match spec_obj.get("required") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(QuarantineError::InvalidSchema(format!(
+                        "field '{name}' required flag must be a boolean"
+                    )));
+                }
+            };
             let required = explicit_required || required_list.iter().any(|r| r == name);
 
             let regex = match spec_obj.get("regex") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(r)) => {
-                    Regex::new(r).map_err(|err| {
+                    compile_bounded_regex(r).map_err(|err| {
                         QuarantineError::InvalidSchema(format!(
-                            "field '{name}' has invalid regex '{r}': {err}"
+                            "field '{name}' has invalid regex: {err}"
                         ))
                     })?;
                     Some(r.clone())
@@ -263,6 +307,72 @@ impl ExtractionSchema {
     }
 }
 
+fn parse_required_list(
+    raw_required: Option<&Value>,
+    props_map: &Map<String, Value>,
+) -> Result<Vec<String>, QuarantineError> {
+    let Some(val) = raw_required else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = val.as_array().ok_or_else(|| {
+        QuarantineError::InvalidSchema("'required' must be an array of field names".to_string())
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let name = item.as_str().ok_or_else(|| {
+            QuarantineError::InvalidSchema("'required' entries must all be strings".to_string())
+        })?;
+        if !props_map.contains_key(name) {
+            return Err(QuarantineError::InvalidSchema(format!(
+                "'required' references undeclared field '{name}'"
+            )));
+        }
+        out.push(name.to_string());
+    }
+    Ok(out)
+}
+
+fn parse_optional_i64(
+    field: &str,
+    bound_name: &str,
+    val: Option<&Value>,
+) -> Result<Option<i64>, QuarantineError> {
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_i64().map(Some).ok_or_else(|| {
+            QuarantineError::InvalidSchema(format!(
+                "field '{field}' {bound_name} must be an integer"
+            ))
+        }),
+    }
+}
+
+fn parse_optional_f64(
+    field: &str,
+    bound_name: &str,
+    val: Option<&Value>,
+) -> Result<Option<f64>, QuarantineError> {
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v.as_f64().ok_or_else(|| {
+                QuarantineError::InvalidSchema(format!(
+                    "field '{field}' {bound_name} must be a finite number"
+                ))
+            })?;
+            if !n.is_finite() {
+                return Err(QuarantineError::InvalidSchema(format!(
+                    "field '{field}' {bound_name} must be finite"
+                )));
+            }
+            Ok(Some(n))
+        }
+    }
+}
+
 fn parse_field_type(
     name: &str,
     spec_obj: &Map<String, Value>,
@@ -270,6 +380,13 @@ fn parse_field_type(
 ) -> Result<ExtractionFieldType, QuarantineError> {
     // Support JSON Schema style `{ "enum": [...] }` even without `"type": "enum"`.
     if let Some(enum_vals) = spec_obj.get("enum").or_else(|| spec_obj.get("values")) {
+        if let Some(ty) = spec_obj.get("type").and_then(Value::as_str) {
+            if !matches!(ty, "enum" | "string") {
+                return Err(QuarantineError::InvalidSchema(format!(
+                    "field '{name}' combines enum values with incompatible type '{ty}'"
+                )));
+            }
+        }
         let arr = enum_vals.as_array().ok_or_else(|| {
             QuarantineError::InvalidSchema(format!(
                 "field '{name}' enum/values must be an array of strings"
@@ -282,11 +399,16 @@ fn parse_field_type(
                     "field '{name}' enum values must all be strings"
                 ))
             })?;
-            if s.len() > max_string_len {
+            if s.chars().count() > max_string_len {
                 return Err(QuarantineError::UnboundedStringRejected {
                     field: name.to_string(),
                     limit: max_string_len,
                 });
+            }
+            if contains_cap_handle_marker(s) || s.chars().any(is_hidden_control_char) {
+                return Err(QuarantineError::InvalidSchema(format!(
+                    "field '{name}' enum value contains disallowed capability handle or control characters"
+                )));
             }
             values.push(s.to_string());
         }
@@ -310,14 +432,16 @@ fn parse_field_type(
             "field '{name}' of type 'enum' requires 'values' or 'enum' array"
         ))),
         "integer" | "int" => {
-            let min = spec_obj
-                .get("min")
-                .or_else(|| spec_obj.get("minimum"))
-                .and_then(Value::as_i64);
-            let max = spec_obj
-                .get("max")
-                .or_else(|| spec_obj.get("maximum"))
-                .and_then(Value::as_i64);
+            let min = parse_optional_i64(
+                name,
+                "min",
+                spec_obj.get("min").or_else(|| spec_obj.get("minimum")),
+            )?;
+            let max = parse_optional_i64(
+                name,
+                "max",
+                spec_obj.get("max").or_else(|| spec_obj.get("maximum")),
+            )?;
             if let (Some(lo), Some(hi)) = (min, max) {
                 if lo > hi {
                     return Err(QuarantineError::InvalidSchema(format!(
@@ -328,14 +452,16 @@ fn parse_field_type(
             Ok(ExtractionFieldType::Integer { min, max })
         }
         "number" | "float" => {
-            let min = spec_obj
-                .get("min")
-                .or_else(|| spec_obj.get("minimum"))
-                .and_then(Value::as_f64);
-            let max = spec_obj
-                .get("max")
-                .or_else(|| spec_obj.get("maximum"))
-                .and_then(Value::as_f64);
+            let min = parse_optional_f64(
+                name,
+                "min",
+                spec_obj.get("min").or_else(|| spec_obj.get("minimum")),
+            )?;
+            let max = parse_optional_f64(
+                name,
+                "max",
+                spec_obj.get("max").or_else(|| spec_obj.get("maximum")),
+            )?;
             if let (Some(lo), Some(hi)) = (min, max) {
                 if lo > hi {
                     return Err(QuarantineError::InvalidSchema(format!(
@@ -367,9 +493,9 @@ fn parse_field_type(
             let pattern = match spec_obj.get("pattern") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(p)) => {
-                    Regex::new(p).map_err(|err| {
+                    compile_bounded_regex(p).map_err(|err| {
                         QuarantineError::InvalidSchema(format!(
-                            "field '{name}' has invalid pattern '{p}': {err}"
+                            "field '{name}' has invalid pattern: {err}"
                         ))
                     })?;
                     Some(p.clone())
@@ -398,10 +524,7 @@ pub fn deterministic_extract(
     schema: &ExtractionSchema,
     vault: &CapVault,
 ) -> Result<Map<String, Value>, QuarantineError> {
-    let cleaned: String = raw_payload
-        .chars()
-        .filter(|c| !ZERO_WIDTH_CHARS.contains(c))
-        .collect();
+    let cleaned = strip_hidden_controls(raw_payload);
 
     let parsed_json: Option<Value> = {
         let trimmed = cleaned.trim();
@@ -431,7 +554,7 @@ fn extract_single_field(
 ) -> Option<Value> {
     // 1. Explicit regex extraction takes highest precedence.
     if let Some(re_str) = &spec.regex {
-        if let Ok(re) = Regex::new(re_str) {
+        if let Ok(re) = compile_bounded_regex(re_str) {
             if let Some(caps) = re.captures(cleaned) {
                 let raw = caps
                     .get(1)
@@ -533,6 +656,10 @@ fn find_key_value_in_text(text: &str, key: &str) -> Option<String> {
     None
 }
 
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
 fn contains_word_ci(haystack_lower: &str, needle_lower: &str) -> bool {
     if needle_lower.is_empty() {
         return false;
@@ -542,12 +669,16 @@ fn contains_word_ci(haystack_lower: &str, needle_lower: &str) -> bool {
     while let Some(rel) = haystack_lower[start..].find(needle_lower) {
         let pos = start + rel;
         let end = pos + needle_lower.len();
-        let left_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
-        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        let left_ok = pos == 0 || !is_word_byte(bytes[pos - 1]);
+        let right_ok = end == bytes.len() || !is_word_byte(bytes[end]);
         if left_ok && right_ok {
             return true;
         }
-        start = pos + 1;
+        let step = haystack_lower[pos..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        start = pos + step;
     }
     false
 }
@@ -652,15 +783,12 @@ fn validate_single_value(
                     field: field.to_string(),
                     detail: "expected string enum value".to_string(),
                 })?;
-            let clean: String = s
-                .chars()
-                .filter(|c| !ZERO_WIDTH_CHARS.contains(c))
-                .collect();
+            let clean = strip_hidden_controls(s);
             check_no_secret_or_handle(field, &clean, vault)?;
             let matched = values.iter().find(|v| *v == &clean).ok_or_else(|| {
                 QuarantineError::FieldValidationFailed {
                     field: field.to_string(),
-                    detail: format!("value '{clean}' is not in allowed enum set"),
+                    detail: "value is not in allowed enum set".to_string(),
                 }
             })?;
             Ok(Value::String(matched.clone()))
@@ -740,10 +868,7 @@ fn validate_single_value(
                     field: field.to_string(),
                     detail: "expected string value".to_string(),
                 })?;
-            let clean: String = s
-                .chars()
-                .filter(|c| !ZERO_WIDTH_CHARS.contains(c))
-                .collect();
+            let clean = strip_hidden_controls(s);
             if clean.chars().count() > *max_length {
                 return Err(QuarantineError::FieldValidationFailed {
                     field: field.to_string(),
@@ -752,13 +877,13 @@ fn validate_single_value(
             }
             check_no_secret_or_handle(field, &clean, vault)?;
             if let Some(pat) = pattern {
-                let re = Regex::new(pat).map_err(|err| {
-                    QuarantineError::InvalidSchema(format!("invalid pattern '{pat}': {err}"))
+                let re = compile_bounded_regex(pat).map_err(|err| {
+                    QuarantineError::InvalidSchema(format!("invalid pattern: {err}"))
                 })?;
                 if !re.is_match(&clean) {
                     return Err(QuarantineError::FieldValidationFailed {
                         field: field.to_string(),
-                        detail: format!("string does not match required pattern '{pat}'"),
+                        detail: "string does not match required pattern".to_string(),
                     });
                 }
             }
@@ -772,7 +897,7 @@ fn check_no_secret_or_handle(
     text: &str,
     vault: &CapVault,
 ) -> Result<(), QuarantineError> {
-    if text.contains("<<CAP:v1:") || vault.contains_any_raw_secret(text) {
+    if contains_cap_handle_marker(text) || vault.contains_secret_or_smuggling(text) {
         return Err(QuarantineError::SecretLeakBlocked {
             field: field.to_string(),
         });
@@ -867,5 +992,127 @@ mod tests {
             validate_extracted_object(&json!({ "note": "ok", "evil": "inject" }), &schema, &vault),
             Err(QuarantineError::UnexpectedField(_))
         ));
+    }
+
+    #[test]
+    fn schema_rejects_oversized_regex_contradictory_type_and_bad_bounds() {
+        // Oversized regex pattern (> 512 bytes) rejected.
+        let huge_regex = "a".repeat(600);
+        let bad_re = json!({
+            "properties": {
+                "x": { "type": "string", "max_length": 32, "pattern": huge_regex }
+            }
+        });
+        assert!(matches!(
+            ExtractionSchema::from_json(&bad_re, 256, 32),
+            Err(QuarantineError::InvalidSchema(_))
+        ));
+
+        // NFA size-limit regex explosion rejected.
+        let nfa_bomb = json!({
+            "properties": {
+                "x": { "type": "string", "max_length": 32, "regex": "(a{100}){100}" }
+            }
+        });
+        assert!(matches!(
+            ExtractionSchema::from_json(&nfa_bomb, 256, 32),
+            Err(QuarantineError::InvalidSchema(_))
+        ));
+
+        // Non-integer min on integer field rejected instead of silently ignored.
+        let bad_int_bound = json!({
+            "properties": {
+                "n": { "type": "integer", "min": 1.5 }
+            }
+        });
+        assert!(matches!(
+            ExtractionSchema::from_json(&bad_int_bound, 256, 32),
+            Err(QuarantineError::InvalidSchema(_))
+        ));
+
+        // Undeclared required field rejected.
+        let bad_req = json!({
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["missing_field"]
+        });
+        assert!(matches!(
+            ExtractionSchema::from_json(&bad_req, 256, 32),
+            Err(QuarantineError::InvalidSchema(_))
+        ));
+
+        // Contradictory type + enum rejected.
+        let bad_enum = json!({
+            "properties": { "status": { "type": "integer", "enum": ["a", "b"] } }
+        });
+        assert!(matches!(
+            ExtractionSchema::from_json(&bad_enum, 256, 32),
+            Err(QuarantineError::InvalidSchema(_))
+        ));
+    }
+
+    #[test]
+    fn deterministic_extract_handles_multibyte_utf8_and_underscore_boundaries() {
+        let schema_json = json!({
+            "properties": {
+                "decision": { "type": "enum", "values": ["approved", "rejected"] },
+                "accent": { "type": "enum", "values": ["é"] }
+            }
+        });
+        let schema = ExtractionSchema::from_json(&schema_json, 256, 32).unwrap();
+        let vault = CapVault::new();
+
+        // Must not panic on multibyte UTF-8 (`aé`) and must not match `approved` inside `not_approved`.
+        let extracted = deterministic_extract("status: not_approved aé", &schema, &vault).unwrap();
+        assert!(!extracted.contains_key("decision"));
+        assert!(!extracted.contains_key("accent"));
+
+        let extracted2 = deterministic_extract("result: approved é!", &schema, &vault).unwrap();
+        assert_eq!(extracted2["decision"], json!("approved"));
+        assert_eq!(extracted2["accent"], json!("é"));
+    }
+
+    #[test]
+    fn validate_blocks_smuggled_secrets_unvaulted_regex_secrets_and_bidi_controls() {
+        use base64::Engine as _;
+
+        let schema_json = json!({
+            "properties": {
+                "note": { "type": "string", "max_length": 128 }
+            },
+            "required": ["note"]
+        });
+        let schema = ExtractionSchema::from_json(&schema_json, 256, 32).unwrap();
+        let mut vault = CapVault::new();
+        let secret = "super_vaulted_secret_9911";
+        let _handle = vault.vault_secret(secret, "fs__read_file", vec![]);
+
+        // Base64-encoded vaulted secret must be blocked.
+        let b64 = base64::engine::general_purpose::STANDARD.encode(secret.as_bytes());
+        assert!(matches!(
+            validate_extracted_object(&json!({ "note": b64 }), &schema, &vault),
+            Err(QuarantineError::SecretLeakBlocked { .. })
+        ));
+
+        // Unvaulted high-confidence AWS key must be blocked.
+        assert!(matches!(
+            validate_extracted_object(&json!({ "note": "AKIAIOSFODNN7EXAMPLE" }), &schema, &vault),
+            Err(QuarantineError::SecretLeakBlocked { .. })
+        ));
+
+        // Case-varied / whitespace-obfuscated capability handle marker must be blocked.
+        assert!(matches!(
+            validate_extracted_object(
+                &json!({ "note": "< < c a p : v 1 : abcd >>" }),
+                &schema,
+                &vault
+            ),
+            Err(QuarantineError::SecretLeakBlocked { .. })
+        ));
+
+        // Bidi override characters are stripped cleanly.
+        let clean =
+            validate_extracted_object(&json!({ "note": "safe\u{202E}text" }), &schema, &vault)
+                .unwrap();
+        assert_eq!(clean["note"], json!("safetext"));
     }
 }

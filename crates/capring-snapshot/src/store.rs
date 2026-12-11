@@ -228,6 +228,7 @@ impl SnapshotStore {
     /// - `modified`: existing workspace files whose contents differ and will be restored.
     /// - `deleted`: files missing from the workspace that rewind will recreate.
     pub fn preview_rewind_diff(&self, snapshot_id: &str) -> Result<SnapshotDiff, SnapshotError> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let manifest = self.load_manifest(snapshot_id)?;
         let (current_files, _) = self.walk_workspace()?;
 
@@ -316,7 +317,7 @@ impl SnapshotStore {
 
         let mut restored_files = Vec::with_capacity(to_restore.len());
         for (rel_path, _expected_hash, bytes) in to_restore {
-            let dest = join_rel_path(&self.workspace_root, rel_path);
+            let dest = ensure_safe_restore_path(&self.workspace_root, rel_path)?;
             if let Ok(meta) = fs::symlink_metadata(&dest) {
                 if meta.file_type().is_symlink() {
                     fs::remove_file(&dest)?;
@@ -423,12 +424,24 @@ fn normalize_rel_path(root: &Path, path: &Path) -> Result<String, SnapshotError>
     Ok(parts.join("/"))
 }
 
-fn join_rel_path(root: &Path, rel_path: &str) -> PathBuf {
-    let mut out = root.to_path_buf();
-    for seg in rel_path.split('/') {
-        out.push(seg);
+fn ensure_safe_restore_path(root: &Path, rel_path: &str) -> Result<PathBuf, SnapshotError> {
+    let segments: Vec<&str> = rel_path.split('/').collect();
+    let mut cur = root.to_path_buf();
+    for &seg in &segments[..segments.len().saturating_sub(1)] {
+        cur.push(seg);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                // Remove symlink directory to prevent symlink traversal outside workspace_root.
+                fs::remove_file(&cur).or_else(|_| fs::remove_dir(&cur))?;
+            } else if !meta.is_dir() {
+                fs::remove_file(&cur)?;
+            }
+        }
     }
-    out
+    if let Some(&last) = segments.last() {
+        cur.push(last);
+    }
+    Ok(cur)
 }
 
 fn hash_file(path: &Path) -> Result<String, SnapshotError> {
